@@ -741,7 +741,8 @@ async function lstMarket(mints) {
 async function loadLsts(run) {
   const holdings = S.info.lsts;
   const mints = holdings.map((h) => h.mint);
-  const marketReady = lstMarket(mints);
+  let priced; // set once Coingecko has answered (market data) or failed (null)
+  const marketReady = lstMarket(mints).then((m) => (priced = m));
   let backing;
   try {
     backing = await backingOf(RPC_URL, mints, rpcOpts);
@@ -750,29 +751,31 @@ async function loadLsts(run) {
     S.lst = { items: [], error: e.message, solPx: {} };
     return render();
   }
+  if (run !== S.run) return;
+  // the backing is shown as soon as it is read; Coingecko can take a while (it retries when busy)
+  if (priced === undefined) setLsts(holdings, backing, null, "loading");
   const market = await marketReady;
   if (run !== S.run) return;
-  setLsts(holdings, backing, market);
+  setLsts(holdings, backing, market, market ? null : "retrying");
   if (!market) retryLstMarket(run, holdings, backing, 0);
 }
 
-function setLsts(holdings, backing, market) {
-  S.lst = { items: lstItems(holdings, backing, market), solPx: market?.sol || {}, noPrices: !market, retrying: false };
+/** priceState: null (prices in), "loading" (first answer pending), "retrying" or "failed" (no prices). */
+function setLsts(holdings, backing, market, priceState) {
+  S.lst = { items: lstItems(holdings, backing, market), solPx: market?.sol || {}, priceState };
   render();
 }
 
 /** Coingecko didn't answer: try again after 15, 30 and 60 seconds, without reading the chain again. */
 function retryLstMarket(run, holdings, backing, attempt) {
-  if (attempt >= 3) return;
-  S.lst.retrying = true;
   setTimeout(async () => {
     if (run !== S.run) return;
     const market = await lstMarket(holdings.map((h) => h.mint));
     if (run !== S.run) return;
-    if (market) return setLsts(holdings, backing, market);
-    S.lst.retrying = attempt + 1 < 3;
+    if (market) return setLsts(holdings, backing, market, null);
+    S.lst.priceState = attempt + 1 < 3 ? "retrying" : "failed";
     render();
-    retryLstMarket(run, holdings, backing, attempt + 1);
+    if (attempt + 1 < 3) retryLstMarket(run, holdings, backing, attempt + 1);
   }, 15000 * 2 ** attempt);
 }
 
@@ -809,9 +812,10 @@ function lstCard(it, px, eta) {
   const m = it.market;
   const sym = m?.symbol || short(it.mint);
   const valueSol = it.amount * (m?.priceSol ?? b?.rate ?? 0);
-  const money = (sol) => (px ? esc(fmtCur(sol * px)) : `<span class="soft">price unavailable</span>`);
+  const loadingPx = S.lst.priceState === "loading";
+  const money = (sol) => (px ? esc(fmtCur(sol * px)) : `<span class="soft">${loadingPx ? "price loading…" : "price unavailable"}</span>`);
   const logo = m?.image ? `<img src="${esc(m.image)}" alt="" referrerpolicy="no-referrer">` : `<img alt="">`;
-  const gapTxt = !it.priced ? "needs the market price" : it.gap == null ? "–" : Math.abs(it.gap) < 0.00005 ? "same as backing" : `${fmtPct(it.gap)} ${it.gap < 0 ? "below" : "above"} backing`;
+  const gapTxt = !it.priced ? (loadingPx ? "loading the market price…" : "needs the market price") : it.gap == null ? "–" : Math.abs(it.gap) < 0.00005 ? "same as backing" : `${fmtPct(it.gap)} ${it.gap < 0 ? "below" : "above"} backing`;
   const routes = it.routes;
   const solPools = it.pools || [];
   const poolUsd = solPools.reduce((s, p) => s + (p.reserveUsd || 0), 0);
@@ -839,7 +843,7 @@ function lstCard(it, px, eta) {
     .join("");
   // no market price: the sale route can't be valued, but it is still a way out
   const noPrice = !it.priced
-    ? `<div class="route"><div><div class="t">Sell on the market now</div><div class="when">At the market price, which didn't load from Coingecko just now${S.lst.retrying ? "; trying again shortly" : ""}</div></div><div class="get">–<small><span class="soft">price unavailable</span></small></div></div>`
+    ? `<div class="route"><div><div class="t">Sell on the market now</div><div class="when">${loadingPx ? "At the market price, loading from Coingecko…" : `At the market price, which didn't load from Coingecko just now${S.lst.priceState === "retrying" ? "; trying again shortly" : ""}`}</div></div><div class="get">–<small><span class="soft">${loadingPx ? "price loading…" : "price unavailable"}</span></small></div></div>`
     : "";
   const backingFact = b
     ? `<div class="fact"><div class="k">Backed by</div><div class="v">${esc(fmtNum(b.rate, 6))} SOL</div><div class="s">per ${esc(sym)}, on chain now</div></div>`
@@ -855,7 +859,7 @@ function lstCard(it, px, eta) {
     <div class="lst-h">${logo}<div><div class="name">${esc(fmtNum(it.amount, 4))} ${esc(sym)}</div><div class="sub">${esc(m?.name || "Liquid staking token")} · worth ${esc(fmtSol(valueSol))}${b && !it.priced ? " at its backing" : ""} = ${money(valueSol)}</div></div></div>
     <div class="facts">
       ${backingFact}
-      <div class="fact"><div class="k">Market pays</div><div class="v">${it.priced ? `${esc(fmtNum(m.priceSol, 6))} SOL` : "–"}</div><div class="s">${!it.priced ? "price unavailable right now" : m?.priceCur != null ? esc(fmtCur(m.priceCur)) : px ? esc(fmtCur(m.priceSol * px)) : m?.priceUsd != null ? esc(fmtUsd(m.priceUsd)) : ""} · Coingecko</div></div>
+      <div class="fact"><div class="k">Market pays</div><div class="v">${it.priced ? `${esc(fmtNum(m.priceSol, 6))} SOL` : "–"}</div><div class="s">${!it.priced ? (loadingPx ? "loading…" : "price unavailable right now") : m?.priceCur != null ? esc(fmtCur(m.priceCur)) : px ? esc(fmtCur(m.priceSol * px)) : m?.priceUsd != null ? esc(fmtUsd(m.priceUsd)) : ""} · Coingecko</div></div>
       <div class="fact"><div class="k">Difference</div><div class="v">${esc(it.gap == null ? "–" : fmtPct(it.gap, 2))}</div><div class="s">${esc(gapTxt)}</div></div>
     </div>
     ${m?.staleCoin ? `<p class="hint"><span class="flag">Old coin price</span> Coingecko's last aggregated price for ${esc(sym)} (${esc(fmtNum(m.staleCoin.priceSol, 6))} SOL) is from ${esc(fmtDate(m.staleCoin.at))}, so the price from its onchain pools is used here.</p>` : ""}
@@ -863,7 +867,7 @@ function lstCard(it, px, eta) {
     ${paydayLine}
     <h3 style="margin:14px 0 2px;font-size:16px">If you needed cash today</h3>
     <div class="routes">${noPrice}${routeHtml}${!noPrice && !routeHtml ? `<p class="hint">No price for this token right now.</p>` : ""}</div>
-    <p class="src">${src}Price: ${!it.priced ? "unavailable right now (Coingecko didn't answer)" : m?.priceSource === "coin" ? `Coingecko /simple/price${m.priceUpdatedAt ? `, updated ${esc(fmtDate(m.priceUpdatedAt))}` : ""}` : "Coingecko onchain token data (/onchain/networks/solana/tokens/multi)"}. Data by Coingecko API.</p>
+    <p class="src">${src}Price: ${!it.priced ? (loadingPx ? "loading from Coingecko" : "unavailable right now (Coingecko didn't answer)") : m?.priceSource === "coin" ? `Coingecko /simple/price${m.priceUpdatedAt ? `, updated ${esc(fmtDate(m.priceUpdatedAt))}` : ""}` : "Coingecko onchain token data (/onchain/networks/solana/tokens/multi)"}. Data by Coingecko API.</p>
   </article>`;
 }
 
