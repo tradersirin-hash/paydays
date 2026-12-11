@@ -334,13 +334,14 @@ async function lookup(raw) {
     return;
   }
   if (lsts.length) loadLsts(run);
-  await pricesReady;
+  // prices load alongside the Solana reads; whatever arrives first is shown first
+  pricesReady.then(() => run === S.run && render());
   if (stakeAccounts.length && S.offline) {
     const snap = await loadSample();
     for (const [e, row] of Object.entries(snap.rewards[SAMPLE_STAKE])) S.epochs.set(Number(e), { results: { [SAMPLE_STAKE]: row }, time: store.time(Number(e)) || null });
     const nowSec = Math.floor(Date.now() / 1000);
-    await loadChunks(historyStart(nowSec), nowSec);
     render();
+    loadChunks(historyStart(nowSec), nowSec).then(() => run === S.run && render());
   } else if (stakeAccounts.length) await readPaydays(run, abort.signal);
   else render();
 }
@@ -388,19 +389,23 @@ function retryPrices() {
   }, 6000 * 2 ** priceRetry.n);
 }
 
+const chunksLoading = new Set(); // "cur:chunk" being fetched now
 async function loadChunks(fromSec, toSec) {
   const need = chunksFor([fromSec, toSec]);
   const all = [];
   for (let k = need[0]; k <= need[need.length - 1]; k++) all.push(k);
-  const missing = all.filter((k) => !S.chunks.has(`${CUR}:${k}`));
+  const missing = all.filter((k) => !S.chunks.has(`${CUR}:${k}`) && !chunksLoading.has(`${CUR}:${k}`));
   await Promise.all(
     missing.map(async (k) => {
+      const id = `${CUR}:${k}`;
+      chunksLoading.add(id);
       try {
-        const j = await api(`/api/prices/solana/${CUR}/${k}`);
-        S.chunks.set(`${CUR}:${k}`, j);
+        S.chunks.set(id, await api(`/api/prices/solana/${CUR}/${k}`));
       } catch (e) {
         console.warn("price chunk", k, e.message);
         retryPrices();
+      } finally {
+        chunksLoading.delete(id);
       }
     }),
   );
@@ -426,8 +431,7 @@ async function readPaydays(run, signal) {
   S.plan = [];
   for (let e = lastPaid; e >= lowest; e--) S.plan.push(e);
   S.read = 0;
-  await loadChunks(startSec, nowSec);
-  if (run !== S.run) return;
+  loadChunks(startSec, nowSec).then(() => run === S.run && render());
   render();
   const fast = SERVER.solana === "custom";
   const reader = new RewardReader({ url: RPC_URL, store, fetchImpl: rpcOpts.fetchImpl, rewardPacer: fast ? new Pacer(6, 110) : new Pacer(4, 2600), timePacer: fast ? new Pacer(8, 110) : new Pacer(8, 1100) });
@@ -493,7 +497,7 @@ function renderSummary(paydays) {
       const y = t.year;
       const noPrices = y.count ? y.value == null : t.all.value == null;
       $("headline").innerHTML = noPrices
-        ? `Staking paid you <b>${fmtSol(y.count ? y.sol : t.all.sol)}</b> ${y.count ? `in ${year}${loading ? " so far" : ""}` : `over the last ${t.all.count} paydays`}. <span class="soft">${priceRetry.timer ? `Some hourly prices from Coingecko haven't loaded yet; trying again in a few seconds.` : `Prices from Coingecko didn't load just now, so values in ${esc(CUR.toUpperCase())} are missing; please try again in a minute.`}</span>`
+        ? `Staking paid you <b>${fmtSol(y.count ? y.sol : t.all.sol)}</b> ${y.count ? `in ${year}${loading ? " so far" : ""}` : `over the last ${t.all.count} paydays`}. <span class="soft">${chunksLoading.size ? "Loading hourly prices from Coingecko…" : priceRetry.timer ? `Some hourly prices from Coingecko haven't loaded yet; trying again in a few seconds.` : `Prices from Coingecko didn't load just now, so values in ${esc(CUR.toUpperCase())} are missing; please try again in a minute.`}</span>`
         : y.count > 0
           ? `Staking paid you <b>${fmtSol(y.sol)}</b> in ${year}${loading ? " so far" : ""}: <b>${fmtCur(y.value)}</b> at the price each payday landed.`
           : `Staking paid you <b>${fmtSol(t.all.sol)}</b> over the last ${t.all.count} paydays: <b>${fmtCur(t.all.value)}</b> when they landed.`;
