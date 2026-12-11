@@ -102,7 +102,7 @@ npm run deploy
 
 ## Privacy
 
-Paydays never asks you to sign anything; connecting a wallet only reads its address. No sign-up, no cookies. The address goes into the link after `#` (which browsers don't send to servers) and into the Solana reads above, which pass through the relay to the Solana endpoint. Paydays keeps no record of who looked up what: the server stores only public chain data it has read (finished-epoch rewards of stake accounts, block times) and hourly prices.
+Paydays never asks you to sign anything; connecting a wallet only reads its address. No sign-up, no cookies. The address goes into the link after `#` (which browsers don't send to servers) and into the Solana reads above, which pass through the relay to the Solana endpoint. Paydays keeps no record of who looked up what: the server stores only public chain data it has read (finished-epoch rewards of stake accounts, block times) and hourly prices, plus a count of Solana reads per UTC day. To keep the shared Solana endpoint's allowance from being used up by one visitor, the relay also counts each visitor's reads by IP address in memory for ten minutes; that count is never written down. The endpoint's URL, which carries its key, never appears in an answer or a log.
 
 ## Known limitations
 
@@ -111,6 +111,7 @@ Paydays never asks you to sign anything; connecting a wallet only reads its addr
 - A payday's time is the block its reward landed in; its price is Coingecko's hourly point nearest that time (within 3 hours).
 - For liquid staking tokens Paydays shows the latest payday and the ways out today, not a history of past paydays. Marinade's own ways out (instant with a fee, or delayed) and INF's backing (a pool of many LSTs) are not read yet.
 - Months and years are in UTC.
+- The live site reads Solana through a keyed endpoint with a monthly allowance. The relay keeps rewards and block times it has read, so they are never read twice, and uses at most 25,000 credits a day (`RPC_DAILY_CREDITS`) and 1,500 per visitor per ten minutes. Past either limit the page says so and offers the saved sample.
 
 ## Prior code
 

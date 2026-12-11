@@ -7,8 +7,20 @@
 //
 // Only the reads Paydays needs are allowed, each with its shape checked. What can never change once it happened
 // is kept in D1 and served from there: a stake account's reward for a finished epoch, and the time of a block.
+// Current account state is kept for a minute, so a sample opened many times costs one read.
+//
+// A keyed endpoint has a monthly allowance (Helius free: 1M credits; getProgramAccounts costs 10, other reads 1).
+// So upstream reads are counted: per visitor in this Worker's memory (never stored), and per UTC day in D1 (a
+// count, nothing else). Past either limit the relay answers 503 and the page offers its saved sample.
+// The endpoint URL can carry a key, so it never appears in an answer or a log: see redact().
 
 export const PUBLIC_RPC = "https://api.mainnet-beta.solana.com";
+export const DAILY_CREDITS = 25000; // about 775k a month at most, under the 1M allowance; RPC_DAILY_CREDITS overrides
+export const VISITOR_CREDITS = 1500; // per visitor per 10 minutes: a new address since January costs about 250
+const VISITOR_WINDOW_MS = 10 * 60e3;
+const CREDITS = { getProgramAccounts: 10 };
+const STATE_TTL = 60; // seconds: account state reads served from the cache
+const STATE_READS = new Set(["getAccountInfo", "getMultipleAccounts", "getTokenAccountsByOwner", "getProgramAccounts"]);
 const STAKE = "Stake11111111111111111111111111111111111111";
 const TOKEN_PROGRAMS = new Set(["TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA", "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"]);
 const ADDR = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -60,24 +72,86 @@ export function checkCall(method, params) {
   }
 }
 
+/**
+ * Text that may reach the page or a log, without the endpoint: its URL, its path and every query value are cut
+ * out, and so is anything that looks like a key (`api-key=...`).
+ */
+export function redact(text, url) {
+  let s = String(text ?? "");
+  if (url) {
+    const parts = [url, url.replace(/\/+$/, "")];
+    try {
+      const u = new URL(url);
+      parts.push(u.href, `${u.origin}${u.pathname}`, u.search.slice(1), ...u.searchParams.values(), ...u.pathname.split("/").filter((p) => p.length >= 12));
+    } catch {
+      // not a URL: the whole string is cut out
+    }
+    for (const p of parts.filter((x) => x && x.length >= 6).sort((a, b) => b.length - a.length)) s = s.split(p).join("[endpoint]");
+  }
+  return s.replace(/((?:api[-_]?)?key|token|secret)=[^&\s"'<>]+/gi, "$1=[hidden]");
+}
+
+const visitors = new Map(); // visitor -> { start, credits }; this Worker instance's memory only
+const dailyTable = new WeakSet(); // databases where the daily count table is known to exist
+
+/** Counts an upstream read against the visitor's and the day's allowance; throws RelayError(503) past either. */
+async function spend(ctx, method) {
+  if (!ctx.rpcCustom) return; // the public endpoint has its own limits and no allowance to use up
+  const credits = CREDITS[method] || 1;
+  if (ctx.visitor) {
+    let v = visitors.get(ctx.visitor);
+    if (!v || ctx.now - v.start > VISITOR_WINDOW_MS) {
+      if (visitors.size > 10000) visitors.clear();
+      v = { start: ctx.now, credits: 0 };
+      visitors.set(ctx.visitor, v);
+    }
+    if (v.credits + credits > VISITOR_CREDITS) throw new RelayError(503, "rpc-limit", "You've made a lot of Solana reads in the last few minutes. Please try again in ten minutes, or see the sample.");
+    v.credits += credits;
+  }
+  if (!ctx.db) return;
+  if (!dailyTable.has(ctx.db)) {
+    await ctx.db.prepare("CREATE TABLE IF NOT EXISTS rpc_daily (day TEXT PRIMARY KEY, credits INTEGER NOT NULL)").run();
+    dailyTable.add(ctx.db);
+  }
+  const day = new Date(ctx.now).toISOString().slice(0, 10);
+  const limit = Number(ctx.env?.RPC_DAILY_CREDITS) || DAILY_CREDITS;
+  const row = await ctx.db
+    .prepare("INSERT INTO rpc_daily (day, credits) VALUES (?, ?) ON CONFLICT(day) DO UPDATE SET credits = credits + excluded.credits RETURNING credits")
+    .bind(day, credits)
+    .first();
+  if (row && row.credits > limit) throw new RelayError(503, "rpc-budget", "Paydays has used today's share of Solana reads. Please try again tomorrow (from 00:00 UTC), or see the sample.");
+}
+
 async function upstream(ctx, method, params) {
   const url = ctx.rpcUrl;
+  await spend(ctx, method);
   let res;
   try {
     res = await ctx.fetchImpl(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
   } catch (e) {
-    throw new RelayError(502, "rpc-unreachable", `Solana RPC unreachable: ${e?.message || e}`);
+    throw new RelayError(502, "rpc-unreachable", `Solana RPC unreachable: ${redact(e?.message || e, url)}`);
   }
   if (res.status === 429) throw new RelayError(429, "rpc-busy", "The Solana endpoint asks us to slow down.");
   const body = await res.json().catch(() => null);
   if (!body) throw new RelayError(502, "rpc-bad-answer", `Solana RPC answered HTTP ${res.status}`);
   if (body.error) {
-    const msg = String(body.error.message || body.error.code);
+    const msg = redact(body.error.message || body.error.code, url);
     if (body.error.code === 429 || /too many/i.test(msg)) throw new RelayError(429, "rpc-busy", msg);
-    if (res.status === 403 || /blocked|forbidden/i.test(msg)) throw new RelayError(503, "rpc-refused", `The Solana endpoint refused this server (${msg}). Set SOLANA_RPC_URL to a keyed endpoint.`);
-    return { error: body.error };
+    if (res.status === 401 || res.status === 403 || /blocked|forbidden|unauthori[sz]ed|api key/i.test(msg)) throw new RelayError(503, "rpc-refused", `The Solana endpoint refused this server (${msg}). Set SOLANA_RPC_URL to a keyed endpoint.`);
+    return { error: { code: body.error.code, message: msg } };
   }
   return { result: body.result };
+}
+
+/** Account state: the same read within a minute is answered from the cache (key: a hash of the call). */
+async function stateRead(ctx, method, params) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([method, params])));
+  const key = `rpc/state/${[...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+  const hit = await ctx.cache.get(key);
+  if (hit) return { result: hit.result, cached: true };
+  const out = await upstream(ctx, method, params);
+  if (!out.error) await ctx.cache.put(key, { result: out.result }, STATE_TTL);
+  return out;
 }
 
 async function currentEpoch(ctx) {
@@ -104,6 +178,7 @@ export async function relay(ctx, method, params) {
     if (out.result != null) await ctx.db.prepare("INSERT OR IGNORE INTO block_times (slot, time) VALUES (?, ?)").bind(slot, out.result).run();
     return out;
   }
+  if (STATE_READS.has(method)) return stateRead(ctx, method, params);
   return upstream(ctx, method, params);
 }
 

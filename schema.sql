@@ -23,6 +23,13 @@ CREATE TABLE IF NOT EXISTS rewards (
   PRIMARY KEY (account, epoch)
 );
 
+-- How many credits of the Solana endpoint's allowance were used on a UTC day (YYYY-MM-DD). A count, nothing else.
+-- The Worker also creates this table itself when it first needs it.
+CREATE TABLE IF NOT EXISTS rpc_daily (
+  day TEXT PRIMARY KEY,
+  credits INTEGER NOT NULL
+);
+
 -- When a block was made (unix seconds): the time a payday landed.
 CREATE TABLE IF NOT EXISTS block_times (
   slot INTEGER PRIMARY KEY,

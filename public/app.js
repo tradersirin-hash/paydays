@@ -27,6 +27,8 @@ const safeStorage = {
 };
 
 const RPC_URL = "/api/rpc";
+// the relay's own limits (src/rpc.js): its message says what happened and when to try again
+const LIMITS = new Set(["rpc-limit", "rpc-budget"]);
 let SERVER = { solana: "public" }; // from /api/health: "custom" = a keyed endpoint that answers fast
 const HISTORY_DAYS = 90; // at least this far back, and always back to 1 January
 const MAX_EPOCHS = 240;
@@ -315,7 +317,7 @@ async function lookup(raw) {
     if (!snap?.info) {
       $("headline").innerHTML =
         e?.status === 503
-          ? `<span class="neg">Live Solana reads are unavailable on this server right now.</span> <button class="btn" id="offlineSample" type="button">See the sample instead</button>`
+          ? `<span class="neg">${esc(LIMITS.has(e.reason) ? e.detail : "Live Solana reads are unavailable on this server right now.")}</span> <button class="btn" id="offlineSample" type="button">See the sample instead</button>`
           : `<span class="neg">Solana didn't answer (${esc(e.message)}). Please try again in a minute.</span>`;
       if ($("offlineSample")) $("offlineSample").onclick = () => lookup(SAMPLE_STAKE);
       return;
@@ -434,7 +436,7 @@ async function readPaydays(run, signal) {
   loadChunks(startSec, nowSec).then(() => run === S.run && render());
   render();
   const fast = SERVER.solana === "custom";
-  const reader = new RewardReader({ url: RPC_URL, store, fetchImpl: rpcOpts.fetchImpl, rewardPacer: fast ? new Pacer(6, 110) : new Pacer(4, 2600), timePacer: fast ? new Pacer(8, 110) : new Pacer(8, 1100) });
+  const reader = new RewardReader({ url: RPC_URL, store, fetchImpl: rpcOpts.fetchImpl, rewardPacer: fast ? new Pacer(5, 140) : new Pacer(4, 2600), timePacer: fast ? new Pacer(5, 250) : new Pacer(8, 1100) });
   try {
     await reader.read(accounts, S.plan, {
       signal,
@@ -449,7 +451,7 @@ async function readPaydays(run, signal) {
     });
   } catch (e) {
     if (e?.name === "AbortError" || run !== S.run) return;
-    S.paused = e.message;
+    S.paused = LIMITS.has(e?.reason) ? e.detail : SERVER.solana === "custom" ? "the Solana endpoint is busy." : "the public Solana endpoint is busy.";
   }
   if (run === S.run) render();
 }
@@ -523,7 +525,7 @@ function renderSummary(paydays) {
     const pct = Math.round((100 * S.read) / S.plan.length);
     $("progressBar").style.width = `${pct}%`;
     $("progressText").innerHTML = S.paused
-      ? `Paused after ${S.read} of ${S.plan.length} epochs: the public Solana endpoint is busy. <button class="link" id="resume" type="button">Resume</button>`
+      ? `Paused after ${S.read} of ${S.plan.length} epochs: ${esc(S.paused)} <button class="link" id="resume" type="button">Resume</button>`
       : `Reading paydays from Solana, newest first: ${S.read} of ${S.plan.length} epochs. ${SERVER.solana === "custom" ? "" : "The free public endpoint answers about one every 2–3 seconds; "}what's read is kept, so it's never read twice.`;
     if (S.paused) $("resume").onclick = () => lookup(S.address);
   } else prog.hidden = true;

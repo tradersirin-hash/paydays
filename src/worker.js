@@ -9,7 +9,7 @@
 import { Coingecko, CoingeckoError, WorkersCache } from "./coingecko.js";
 import { FIAT, fiatName } from "./fiat.js";
 import { marketOf, solPoolsOf } from "./market.js";
-import { PUBLIC_RPC, RelayError, relay } from "./rpc.js";
+import { PUBLIC_RPC, RelayError, redact, relay } from "./rpc.js";
 
 export const VERSION = "1.0.0";
 export const PRICE_CHUNK_SEC = 88 * 86400; // the API returns hourly points for windows up to 90 days
@@ -72,8 +72,8 @@ export async function handle(request, ctx) {
   } catch (e) {
     if (e instanceof HttpError) return json({ error: e.code, message: e.message }, e.status);
     if (e instanceof CoingeckoError) return json({ error: "coingecko", message: e.message, status: e.status }, 502);
-    console.error(e);
-    return json({ error: "internal", message: String(e?.message || e) }, 500);
+    console.error(redact(e?.stack || e, ctx.rpcUrl));
+    return json({ error: "internal", message: redact(e?.message || e, ctx.rpcUrl) }, 500);
   }
 }
 
@@ -106,7 +106,8 @@ async function rpcCall(ctx, request) {
   const id = body?.id ?? 1;
   if (!body || typeof body.method !== "string") return json({ jsonrpc: "2.0", id, error: { code: -32600, message: "invalid request" } }, 400);
   try {
-    const out = await relay(ctx, body.method, body.params || []);
+    // the visitor's address is used only to count their reads in memory (see src/rpc.js), never stored
+    const out = await relay({ ...ctx, visitor: request.headers.get("cf-connecting-ip") }, body.method, body.params || []);
     return json({ jsonrpc: "2.0", id, ...out });
   } catch (e) {
     if (e instanceof RelayError) return json({ jsonrpc: "2.0", id, error: { code: e.status === 429 ? 429 : -32000, message: e.message, reason: e.code } }, e.status);

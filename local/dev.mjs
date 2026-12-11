@@ -10,6 +10,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { MemoryCache } from "../src/coingecko.js";
+import { redact } from "../src/rpc.js";
 import { context, handle, tick } from "../src/worker.js";
 import { openD1 } from "./d1.mjs";
 
@@ -51,14 +52,14 @@ createServer(async (req, res) => {
     res.writeHead(200, { "content-type": TYPES[extname(file)] || "application/octet-stream", "cache-control": "no-store" });
     res.end(readFileSync(file));
   } catch (e) {
-    console.error(e);
+    console.error(redact(e?.stack || e, env.SOLANA_RPC_URL));
     res.writeHead(500);
     res.end("error");
   }
 }).listen(port, () => console.log(`Paydays on http://localhost:${port}`));
 
 if (!args.includes("--no-cron")) {
-  const run = () => tick(context(env, null)).catch((e) => console.error("tick", e?.message || e));
+  const run = () => tick(context(env, null)).catch((e) => console.error("tick", redact(e?.message || e, env.SOLANA_RPC_URL)));
   setInterval(run, 30 * 60e3);
   setTimeout(run, 2000);
 }

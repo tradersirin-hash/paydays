@@ -24,10 +24,12 @@ const U64_MAX = "18446744073709551615";
 export const RPC_DEFAULT = "https://api.mainnet-beta.solana.com";
 
 export class RpcError extends Error {
-  constructor(method, status, message) {
+  constructor(method, status, message, reason) {
     super(`${method}: ${message}`);
     this.method = method;
     this.status = status;
+    this.detail = message; // the message alone, without the method
+    this.reason = reason; // the Paydays relay's reason code, if it sent one (rpc-limit, rpc-budget, ...)
   }
 }
 
@@ -53,7 +55,7 @@ export async function rpc(url, method, params = [], { fetchImpl = (...a) => fetc
   }
   if (body.error) {
     const code = body.error.code;
-    throw new RpcError(method, code === 429 || /too many/i.test(body.error.message || "") ? 429 : res.status || 500, body.error.message || String(code));
+    throw new RpcError(method, code === 429 || /too many/i.test(body.error.message || "") ? 429 : res.status || 500, body.error.message || String(code), body.error.reason);
   }
   onMeta?.(body);
   return body.result;

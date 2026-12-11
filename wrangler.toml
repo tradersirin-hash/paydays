@@ -25,3 +25,6 @@ COINGECKO_PLAN = "pro"
 #                       Without a key the Worker uses the keyless public API, slower and with less history.
 #   SOLANA_RPC_URL      A Solana mainnet RPC URL with reward history that serves cloud servers (a keyed endpoint).
 #                       The public endpoint refuses Cloudflare; local runs with Node use it without a key.
+#                       The URL can carry a key: the Worker never shows it in an answer or a log.
+#
+# Optional var: RPC_DAILY_CREDITS (default 25000), the most of the endpoint's credits the relay uses in a UTC day.

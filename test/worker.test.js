@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MemoryCache } from "../src/coingecko.js";
-import { checkCall, RelayError } from "../src/rpc.js";
+import { checkCall, redact, RelayError, VISITOR_CREDITS } from "../src/rpc.js";
 import { context, handle, PRICE_CHUNK_SEC } from "../src/worker.js";
 import { openD1 } from "../local/d1.mjs";
 
@@ -189,4 +189,80 @@ test("health says which Solana endpoint is in use without showing it", async () 
   assert.ok(!JSON.stringify(h.body).includes("secret"));
   const pub = await get(makeCtx(upstreams(), { SOLANA_RPC_URL: "https://api.mainnet-beta.solana.com" }).ctx(), "/api/health");
   assert.equal(pub.body.solana, "public");
+});
+
+// ---- the keyed endpoint: its URL stays secret, its allowance is rationed ----
+
+const KEYED = "https://mainnet.rpc-provider.test/?api-key=k3y-0f-the-f0under";
+const rpcFrom = async (ctx, method, params, ip) => {
+  const headers = ip ? { "cf-connecting-ip": ip } : {};
+  const res = await handle(new Request("https://paydays.test/api/rpc", { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) }), ctx);
+  return { status: res.status, text: await res.text() };
+};
+
+test("redact() cuts the endpoint, its key and key-like values out of any text", () => {
+  const msg = `request to ${KEYED} failed; key k3y-0f-the-f0under; see https://mainnet.rpc-provider.test/?api-key=k3y-0f-the-f0under&x=1`;
+  const out = redact(msg, KEYED);
+  assert.ok(!out.includes("k3y-0f-the-f0under"), out);
+  assert.match(out, /[endpoint]/);
+  const path = "https://solana-mainnet.provider.test/a1b2c3d4e5f6a7b8c9d0/";
+  assert.ok(!redact(`POST ${path.slice(0, -1)} -> 401`, path).includes("a1b2c3d4e5f6a7b8c9d0"));
+  assert.equal(redact("token=abc&api_key=def", null), "token=[hidden]&api_key=[hidden]");
+  assert.equal(redact("getInflationReward: too many requests", KEYED), "getInflationReward: too many requests");
+});
+
+test("no answer from the relay shows the endpoint's URL or key, whatever the endpoint says", async () => {
+  const secret = "k3y-0f-the-f0under";
+  const answers = [
+    () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32602, message: `invalid params for ${KEYED}`, data: { url: KEYED } } }),
+    () => Response.json({ jsonrpc: "2.0", id: 1, error: { code: -32401, message: `Unauthorized: api-key=${secret}` } }, { status: 401 }),
+    () => {
+      throw new TypeError(`fetch failed: ${KEYED}`);
+    },
+    () => new Response(`<html>${KEYED}</html>`, { status: 500 }),
+  ];
+  for (const answer of answers) {
+    const env = { DB: openD1(), __cache: new MemoryCache(), __fetch: async () => answer(), __now: () => NOW, SOLANA_RPC_URL: KEYED };
+    const r = await rpcFrom(context(env), "getAccountInfo", [A]);
+    assert.ok(r.status >= 400 || /error/.test(r.text), r.text);
+    assert.ok(!r.text.includes(secret) && !r.text.includes("rpc-provider.test"), r.text);
+  }
+});
+
+test("a day's reads of the keyed endpoint stop at RPC_DAILY_CREDITS; stored and cached reads don't count", async () => {
+  const up = upstreams({ rewards: { 1100: { [A]: { epoch: 1100, amount: 5, postBalance: 10, effectiveSlot: 475200000, commission: 0 } } } });
+  const env = { DB: openD1(), __cache: new MemoryCache(), __fetch: up.fetchImpl, __now: () => NOW, SOLANA_RPC_URL: KEYED, RPC_DAILY_CREDITS: "3" };
+  const ctx = () => context(env);
+  assert.equal((await rpcFrom(ctx(), "getInflationReward", [[A], { epoch: 1100 }])).status, 200); // reward + epoch clock: 2
+  assert.equal((await rpcFrom(ctx(), "getInflationReward", [[A], { epoch: 1100 }])).status, 200); // from D1: free
+  assert.equal((await rpcFrom(ctx(), "getAccountInfo", [A])).status, 200); // 3
+  assert.equal((await rpcFrom(ctx(), "getAccountInfo", [A])).status, 200); // cached for a minute: free
+  const over = await rpcFrom(ctx(), "getAccountInfo", [B]);
+  assert.equal(over.status, 503);
+  assert.equal(JSON.parse(over.text).error.reason, "rpc-budget");
+  assert.equal(up.calls.filter((c) => c.startsWith("rpc:")).length, 3);
+  const row = await env.DB.prepare("SELECT day, credits FROM rpc_daily").first();
+  assert.deepEqual(row, { day: "2026-12-11", credits: 4 });
+});
+
+test("one visitor's reads are limited per ten minutes, in memory; getProgramAccounts costs 10", async () => {
+  const up = upstreams();
+  const env = { DB: openD1(), __cache: new MemoryCache(), __fetch: up.fetchImpl, __now: () => NOW, SOLANA_RPC_URL: KEYED };
+  const B58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  const gpa = (i) => ["Stake11111111111111111111111111111111111111", { encoding: "base64", filters: [{ memcmp: { offset: 12, bytes: A.slice(0, 42) + B58[Math.floor(i / 58)] + B58[i % 58] } }] }];
+  const n = VISITOR_CREDITS / 10;
+  for (let i = 0; i < n; i++) assert.equal((await rpcFrom(context(env), "getProgramAccounts", gpa(i), "198.51.100.7")).status, 200);
+  const over = await rpcFrom(context(env), "getProgramAccounts", gpa(n), "198.51.100.7");
+  assert.equal(over.status, 503);
+  assert.equal(JSON.parse(over.text).error.reason, "rpc-limit");
+  assert.equal((await rpcFrom(context(env), "getProgramAccounts", gpa(n), "198.51.100.8")).status, 200); // someone else
+  const tables = env.DB.raw.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((r) => r.name);
+  for (const t of tables) assert.ok(!JSON.stringify(env.DB.raw.prepare(`SELECT * FROM ${t}`).all()).includes("198.51.100"), t);
+});
+
+test("the public endpoint is not rationed", async () => {
+  const up = upstreams();
+  const env = { DB: openD1(), __cache: new MemoryCache(), __fetch: up.fetchImpl, __now: () => NOW, RPC_DAILY_CREDITS: "1" };
+  for (const who of [A, B]) assert.equal((await rpcFrom(context(env), "getAccountInfo", [who])).status, 200);
+  assert.equal(await env.DB.prepare("SELECT credits FROM rpc_daily").first().catch(() => null), null);
 });
