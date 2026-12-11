@@ -367,7 +367,25 @@ async function loadNowPrice() {
     S.nowPx = j.sol;
   } catch {
     S.nowPx = null;
+    retryPrices();
   }
+}
+
+/** Coingecko answered "busy" or failed: try the missing prices again a little later, a few times. */
+let priceRetry = { timer: null, n: 0, key: "" };
+function retryPrices() {
+  const key = `${S.run}:${CUR}`;
+  if (priceRetry.key !== key) priceRetry = { timer: null, n: 0, key };
+  if (priceRetry.timer || priceRetry.n >= 4) return;
+  priceRetry.timer = setTimeout(async () => {
+    priceRetry.timer = null;
+    priceRetry.n++;
+    if (`${S.run}:${CUR}` !== key || !S.info) return;
+    if (!S.nowPx) await loadNowPrice();
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (S.info.stakeAccounts.length) await loadChunks(historyStart(nowSec), nowSec);
+    render();
+  }, 6000 * 2 ** priceRetry.n);
 }
 
 async function loadChunks(fromSec, toSec) {
@@ -382,6 +400,7 @@ async function loadChunks(fromSec, toSec) {
         S.chunks.set(`${CUR}:${k}`, j);
       } catch (e) {
         console.warn("price chunk", k, e.message);
+        retryPrices();
       }
     }),
   );
@@ -472,9 +491,9 @@ function renderSummary(paydays) {
       $("headline").innerHTML = loading ? `<span class="soft">Reading your paydays from Solana, newest first…</span>` : `${fmtSol(staked)} staked, but no paydays in this period yet.`;
     } else {
       const y = t.year;
-      const noPrices = !S.points.length;
+      const noPrices = y.count ? y.value == null : t.all.value == null;
       $("headline").innerHTML = noPrices
-        ? `Staking paid you <b>${fmtSol(y.count ? y.sol : t.all.sol)}</b> ${y.count ? `in ${year}${loading ? " so far" : ""}` : `over the last ${t.all.count} paydays`}. <span class="soft">Prices from Coingecko didn't load just now, so values in ${esc(CUR.toUpperCase())} are missing; please try again in a minute.</span>`
+        ? `Staking paid you <b>${fmtSol(y.count ? y.sol : t.all.sol)}</b> ${y.count ? `in ${year}${loading ? " so far" : ""}` : `over the last ${t.all.count} paydays`}. <span class="soft">${priceRetry.timer ? `Some hourly prices from Coingecko haven't loaded yet; trying again in a few seconds.` : `Prices from Coingecko didn't load just now, so values in ${esc(CUR.toUpperCase())} are missing; please try again in a minute.`}</span>`
         : y.count > 0
           ? `Staking paid you <b>${fmtSol(y.sol)}</b> in ${year}${loading ? " so far" : ""}: <b>${fmtCur(y.value)}</b> at the price each payday landed.`
           : `Staking paid you <b>${fmtSol(t.all.sol)}</b> over the last ${t.all.count} paydays: <b>${fmtCur(t.all.value)}</b> when they landed.`;

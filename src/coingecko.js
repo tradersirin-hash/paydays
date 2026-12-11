@@ -69,10 +69,13 @@ export class Coingecko {
     const headers = { accept: "application/json", "user-agent": "Paydays/1.0 (+https://paydays.tradersirin.workers.dev)" };
     if (host.header) headers[host.header] = this.key;
     let res;
+    // the keyless API allows only a few calls a minute, so it gets longer pauses
+    const waits = this.mode === "keyless" ? [3000, 8000, 20000] : [800, 1600];
     for (let attempt = 0; ; attempt++) {
       res = await this.fetchImpl(url, { headers });
-      if ((res.status === 429 || res.status >= 500) && attempt < 2) {
-        await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+      if ((res.status === 429 || res.status >= 500) && attempt < waits.length) {
+        const after = Number(res.headers?.get?.("retry-after"));
+        await new Promise((r) => setTimeout(r, after > 0 && after <= 60 ? after * 1000 : waits[attempt]));
         continue;
       }
       break;
