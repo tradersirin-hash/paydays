@@ -18,6 +18,3 @@ submission/
 # OS
 .DS_Store
 Thumbs.db
-
-# Editor and tool config
-.claude/
