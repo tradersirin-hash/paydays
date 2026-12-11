@@ -4,7 +4,7 @@
 import { SLOTS_PER_EPOCH, STAKE_PROGRAM, epochInfo, parseAddress, parseStakeAccount, rpc, stakeAccountsOf, stakeState, tokenBalances } from "./lib/solana.js";
 import { MemoryStore, Pacer, RewardReader } from "./lib/rewards.js";
 import { backingOf, lstRegistry, registryInfo } from "./lib/lst.js";
-import { chunksFor, decompose, lstExits, lstPayday, marketGap, mergePoints, nearestPrice, paydaysInYear, statementCsv, stakeStateText, totals, valuePaydays, buildPaydays, DAY } from "./lib/paydays.js";
+import { chunksFor, decompose, lstItems, mergePoints, nearestPrice, paydaysInYear, statementCsv, stakeStateText, totals, valuePaydays, buildPaydays, DAY } from "./lib/paydays.js";
 import { SAMPLE_LST, SAMPLE_STAKE } from "./lib/samples.js";
 
 const $ = (id) => document.getElementById(id);
@@ -508,7 +508,9 @@ function renderSummary(paydays) {
     $("tiles").innerHTML = tile("Last 7 days", t.week) + tile(new Intl.DateTimeFormat(undefined, { month: "long" }).format(new Date()), t.month) + tile(`${year}`, t.year);
   } else {
     const lp = S.lst ? S.lst.items.reduce((s, x) => s + (x.payday ?? 0), 0) : null;
-    $("headline").innerHTML = S.lst
+    $("headline").innerHTML = S.lst?.error
+      ? `<span class="neg">Couldn't read your liquid staking tokens from Solana just now. Please try again in a minute.</span>`
+      : S.lst
       ? `No native stake here; your ${S.info.lsts.length} liquid staking token${S.info.lsts.length === 1 ? "" : "s"} earned <b>${fmtSol(lp)}</b> at the latest payday${px ? `: <b>${fmtCur(lp * px)}</b>` : ""}. ${S.info.lsts.length === 1 ? "Its paydays are" : "Their paydays are"} built into the token's value.`
       : `<span class="soft">Reading your liquid staking tokens…</span>`;
     $("tiles").innerHTML = "";
@@ -724,28 +726,54 @@ function printSheet(paydays, year) {
 
 // ---------- LSTs ----------
 
+/** Market data of the held LSTs from Coingecko (through the server), or null if it didn't answer. */
+async function lstMarket(mints) {
+  try {
+    const parts = await Promise.all(chunk(mints, 30).map((part) => api(`/api/market?mints=${part.join(",")}&currency=${CUR}&pools=${part.slice(0, 6).join(",")}`)));
+    return { tokens: Object.assign({}, ...parts.map((m) => m.tokens)), pools: Object.assign({}, ...parts.map((m) => m.pools)), sol: parts[0]?.sol || {} };
+  } catch (e) {
+    console.warn("lst market", e.message);
+    return null;
+  }
+}
+
+// What backs a token is read on chain and stands on its own; prices from Coingecko are added when they come.
 async function loadLsts(run) {
   const holdings = S.info.lsts;
+  const mints = holdings.map((h) => h.mint);
+  const marketReady = lstMarket(mints);
+  let backing;
   try {
-    const mints = holdings.map((h) => h.mint);
-    const [backing, market] = await Promise.all([backingOf(RPC_URL, mints, rpcOpts), Promise.all(chunk(mints, 30).map((part) => api(`/api/market?mints=${part.join(",")}&currency=${CUR}&pools=${part.slice(0, 6).join(",")}`)))]);
-    if (run !== S.run) return;
-    const tokens = Object.assign({}, ...market.map((m) => m.tokens));
-    const pools = Object.assign({}, ...market.map((m) => m.pools));
-    const solPx = market[0]?.sol || {};
-    const items = holdings.map((h) => {
-      const b = backing.get(h.mint) || null;
-      const m = tokens[h.mint] || null;
-      const solValue = h.amount * (b?.rate ?? m?.priceSol ?? 0);
-      return { ...h, backing: b, market: m, pools: pools[h.mint] || null, solValue, payday: lstPayday(h.amount, b), gap: marketGap(b, m) };
-    });
-    items.sort((a, b) => b.solValue - a.solValue);
-    S.lst = { items, solPx };
+    backing = await backingOf(RPC_URL, mints, rpcOpts);
   } catch (e) {
     if (run !== S.run) return;
     S.lst = { items: [], error: e.message, solPx: {} };
+    return render();
   }
+  const market = await marketReady;
+  if (run !== S.run) return;
+  setLsts(holdings, backing, market);
+  if (!market) retryLstMarket(run, holdings, backing, 0);
+}
+
+function setLsts(holdings, backing, market) {
+  S.lst = { items: lstItems(holdings, backing, market), solPx: market?.sol || {}, noPrices: !market, retrying: false };
   render();
+}
+
+/** Coingecko didn't answer: try again after 15, 30 and 60 seconds, without reading the chain again. */
+function retryLstMarket(run, holdings, backing, attempt) {
+  if (attempt >= 3) return;
+  S.lst.retrying = true;
+  setTimeout(async () => {
+    if (run !== S.run) return;
+    const market = await lstMarket(holdings.map((h) => h.mint));
+    if (run !== S.run) return;
+    if (market) return setLsts(holdings, backing, market);
+    S.lst.retrying = attempt + 1 < 3;
+    render();
+    retryLstMarket(run, holdings, backing, attempt + 1);
+  }, 15000 * 2 ** attempt);
 }
 
 /** How a holding compares with the liquidity of the SOL pools, in plain words. */
@@ -781,16 +809,17 @@ function lstCard(it, px, eta) {
   const m = it.market;
   const sym = m?.symbol || short(it.mint);
   const valueSol = it.amount * (m?.priceSol ?? b?.rate ?? 0);
+  const money = (sol) => (px ? esc(fmtCur(sol * px)) : `<span class="soft">price unavailable</span>`);
   const logo = m?.image ? `<img src="${esc(m.image)}" alt="" referrerpolicy="no-referrer">` : `<img alt="">`;
-  const gapTxt = it.gap == null ? "–" : Math.abs(it.gap) < 0.00005 ? "same as backing" : `${fmtPct(it.gap)} ${it.gap < 0 ? "below" : "above"} backing`;
-  const routes = lstExits(it.amount, b, m);
+  const gapTxt = !it.priced ? "needs the market price" : it.gap == null ? "–" : Math.abs(it.gap) < 0.00005 ? "same as backing" : `${fmtPct(it.gap)} ${it.gap < 0 ? "below" : "above"} backing`;
+  const routes = it.routes;
   const solPools = it.pools || [];
   const poolUsd = solPools.reduce((s, p) => s + (p.reserveUsd || 0), 0);
   const holdingUsd = valueSol * (S.lst.solPx?.usd ?? 0);
   const routeHtml = routes
     .map((r) => {
       if (r.id === "market")
-        return `<div class="route"><div><div class="t">Sell on the market now</div><div class="when">${m?.priceSource === "coin" ? "At the price Coingecko shows across markets" : "At the price in its onchain pools (Coingecko onchain data)"}, before any price impact</div></div><div class="get">${esc(fmtSol(r.sol))}<small>${px ? esc(fmtCur(r.sol * px)) : ""}</small></div><div class="note">${
+        return `<div class="route"><div><div class="t">Sell on the market now</div><div class="when">${m?.priceSource === "coin" ? "At the price Coingecko shows across markets" : "At the price in its onchain pools (Coingecko onchain data)"}, before any price impact</div></div><div class="get">${esc(fmtSol(r.sol))}<small>${money(r.sol)}</small></div><div class="note">${
           solPools.length
             ? `SOL pools for ${esc(sym)}: ${esc(fmtUsd(poolUsd))} of liquidity in the ${solPools.length} largest; the biggest is ${esc(solPools[0].name)} on ${esc(solPools[0].dex)} (${esc(fmtUsd(solPools[0].reserveUsd))}). ${poolUsd ? esc(shareOf(holdingUsd, poolUsd, sym)) : ""}`
             : m?.reserveUsd != null
@@ -803,11 +832,15 @@ function lstCard(it, px, eta) {
           : r.enoughReserve === false
             ? `<span class="flag">Reserve too small</span> The pool's reserve holds ${esc(fmtSol(r.reserveSol))} right now, less than your ${esc(sym)} is backed by.`
             : `The pool's reserve holds ${esc(fmtSol(r.reserveSol))} that can go out right away.`;
-        return `<div class="route"><div><div class="t">Withdraw SOL from the stake pool now</div><div class="when">Full backing, less the pool's ${esc(fmtPct(r.fee, 2).replace("+", ""))} fee (read from the pool account)</div></div><div class="get">${esc(fmtSol(r.sol))}<small>${px ? esc(fmtCur(r.sol * px)) : ""}</small></div><div class="note">${note}</div></div>`;
+        return `<div class="route"><div><div class="t">Withdraw SOL from the stake pool now</div><div class="when">Full backing, less the pool's ${esc(fmtPct(r.fee, 2).replace("+", ""))} fee (read from the pool account)</div></div><div class="get">${esc(fmtSol(r.sol))}<small>${money(r.sol)}</small></div><div class="note">${note}</div></div>`;
       }
-      return `<div class="route"><div><div class="t">Withdraw as a stake account, then unstake</div><div class="when">Full backing, less the pool's ${esc(fmtPct(r.fee, 2).replace("+", ""))} fee; free to withdraw after the next payday, in about ${esc(fmtDur(eta - Date.now()))}</div></div><div class="get">${esc(fmtSol(r.sol))}<small>${px ? esc(fmtCur(r.sol * px)) : ""}</small></div></div>`;
+      return `<div class="route"><div><div class="t">Withdraw as a stake account, then unstake</div><div class="when">Full backing, less the pool's ${esc(fmtPct(r.fee, 2).replace("+", ""))} fee; free to withdraw after the next payday, in about ${esc(fmtDur(eta - Date.now()))}</div></div><div class="get">${esc(fmtSol(r.sol))}<small>${money(r.sol)}</small></div></div>`;
     })
     .join("");
+  // no market price: the sale route can't be valued, but it is still a way out
+  const noPrice = !it.priced
+    ? `<div class="route"><div><div class="t">Sell on the market now</div><div class="when">At the market price, which didn't load from Coingecko just now${S.lst.retrying ? "; trying again shortly" : ""}</div></div><div class="get">–<small><span class="soft">price unavailable</span></small></div></div>`
+    : "";
   const backingFact = b
     ? `<div class="fact"><div class="k">Backed by</div><div class="v">${esc(fmtNum(b.rate, 6))} SOL</div><div class="s">per ${esc(sym)}, on chain now</div></div>`
     : `<div class="fact"><div class="k">Backed by</div><div class="v">–</div><div class="s">${it.kind === "multi" ? "a pool of many LSTs: not one number" : "not read"}</div></div>`;
@@ -819,18 +852,18 @@ function lstCard(it, px, eta) {
         : "";
   const src = b?.pool ? `Backing: <a href="${explorer(b.pool)}" target="_blank" rel="noopener">${b.kind === "marinade" ? "Marinade state account" : "stake pool account"} ${esc(short(b.pool))}</a>${b.epoch != null ? `, updated in epoch ${b.epoch}` : ""}. ` : "";
   return `<article class="card lst">
-    <div class="lst-h">${logo}<div><div class="name">${esc(fmtNum(it.amount, 4))} ${esc(sym)}</div><div class="sub">${esc(m?.name || "Liquid staking token")} · worth ${esc(fmtSol(valueSol))}${px ? ` = ${esc(fmtCur(valueSol * px))}` : ""}</div></div></div>
+    <div class="lst-h">${logo}<div><div class="name">${esc(fmtNum(it.amount, 4))} ${esc(sym)}</div><div class="sub">${esc(m?.name || "Liquid staking token")} · worth ${esc(fmtSol(valueSol))}${b && !it.priced ? " at its backing" : ""} = ${money(valueSol)}</div></div></div>
     <div class="facts">
       ${backingFact}
-      <div class="fact"><div class="k">Market pays</div><div class="v">${esc(fmtNum(m?.priceSol, 6))} SOL</div><div class="s">${m?.priceCur != null ? esc(fmtCur(m.priceCur)) : m?.priceSol != null && px ? esc(fmtCur(m.priceSol * px)) : m?.priceUsd != null ? esc(fmtUsd(m.priceUsd)) : ""} · Coingecko</div></div>
+      <div class="fact"><div class="k">Market pays</div><div class="v">${it.priced ? `${esc(fmtNum(m.priceSol, 6))} SOL` : "–"}</div><div class="s">${!it.priced ? "price unavailable right now" : m?.priceCur != null ? esc(fmtCur(m.priceCur)) : px ? esc(fmtCur(m.priceSol * px)) : m?.priceUsd != null ? esc(fmtUsd(m.priceUsd)) : ""} · Coingecko</div></div>
       <div class="fact"><div class="k">Difference</div><div class="v">${esc(it.gap == null ? "–" : fmtPct(it.gap, 2))}</div><div class="s">${esc(gapTxt)}</div></div>
     </div>
     ${m?.staleCoin ? `<p class="hint"><span class="flag">Old coin price</span> Coingecko's last aggregated price for ${esc(sym)} (${esc(fmtNum(m.staleCoin.priceSol, 6))} SOL) is from ${esc(fmtDate(m.staleCoin.at))}, so the price from its onchain pools is used here.</p>` : ""}
     ${it.gap != null && Math.abs(it.gap) > 0.05 ? `<p class="hint"><span class="flag">Large gap</span> A gap this large usually means the token trades little${m?.reserveUsd != null ? ` (${esc(fmtUsd(m.reserveUsd))} of liquidity in its pools)` : ""}; a sale of any size would move the price.</p>` : ""}
     ${paydayLine}
     <h3 style="margin:14px 0 2px;font-size:16px">If you needed cash today</h3>
-    <div class="routes">${routeHtml || `<p class="hint">No price for this token right now.</p>`}</div>
-    <p class="src">${src}Price: ${m?.priceSource === "coin" ? `Coingecko /simple/price${m.priceUpdatedAt ? `, updated ${esc(fmtDate(m.priceUpdatedAt))}` : ""}` : "Coingecko onchain token data (/onchain/networks/solana/tokens/multi)"}. Data by Coingecko API.</p>
+    <div class="routes">${noPrice}${routeHtml}${!noPrice && !routeHtml ? `<p class="hint">No price for this token right now.</p>` : ""}</div>
+    <p class="src">${src}Price: ${!it.priced ? "unavailable right now (Coingecko didn't answer)" : m?.priceSource === "coin" ? `Coingecko /simple/price${m.priceUpdatedAt ? `, updated ${esc(fmtDate(m.priceUpdatedAt))}` : ""}` : "Coingecko onchain token data (/onchain/networks/solana/tokens/multi)"}. Data by Coingecko API.</p>
   </article>`;
 }
 

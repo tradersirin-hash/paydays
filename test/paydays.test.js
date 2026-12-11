@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { buildPaydays, chunkOf, chunksFor, decompose, lstExits, lstPayday, marketGap, mergePoints, nearestPrice, paydaysInYear, PRICE_CHUNK_SEC, rewardTime, statementCsv, totals, valuePaydays } from "../public/lib/paydays.js";
+import { buildPaydays, chunkOf, chunksFor, decompose, lstExits, lstItems, lstPayday, marketGap, mergePoints, nearestPrice, paydaysInYear, PRICE_CHUNK_SEC, rewardTime, statementCsv, totals, valuePaydays } from "../public/lib/paydays.js";
 
 const H = 3600;
 const T0 = Date.UTC(2026, 0, 1) / 1000; // 1 Jan 2026 00:00 UTC
@@ -111,4 +111,35 @@ test("LST exits: market, SOL from the pool and stake from the pool, each with it
   assert.ok(Math.abs(marketGap(backing, { priceSol: 1.29 }) - (1.29 / 1.3 - 1)) < 1e-12);
   assert.ok(Math.abs(lstPayday(100, backing) - 0.02) < 1e-9);
   assert.deepEqual(lstExits(5, { kind: "marinade", rate: 1.4 }, null), []);
+});
+
+test("without Coingecko's prices an LST still shows its backing, latest payday and the stake pool's ways out", () => {
+  const bsol = "bSo13r4TkiE4KumL71LsHTPpL2euBYLFx6h9HP3piy1";
+  const jito = "J1toso1uCk3RLmjorhTtrVwY9HJ7X8V9yYac6Y7kGCPn";
+  const holdings = [
+    { mint: jito, amount: 2 },
+    { mint: bsol, amount: 946.1244 },
+  ];
+  const backing = new Map([[bsol, { kind: "spl", rate: 1.330534, prevRate: 1.330352, solWithdrawalFee: 0.001, stakeWithdrawalFee: 0.001, reserveSol: 2788.7 }]]);
+
+  const bare = lstItems(holdings, backing, null);
+  assert.deepEqual(bare.map((x) => x.mint), [bsol, jito]); // largest first, by what backs it
+  const b = bare[0];
+  assert.equal(b.priced, false);
+  assert.equal(b.gap, null);
+  assert.ok(Math.abs(b.solValue - 946.1244 * 1.330534) < 1e-9);
+  assert.ok(Math.abs(b.payday - 946.1244 * 0.000182) < 1e-9);
+  assert.deepEqual(b.routes.map((r) => r.id), ["pool-sol", "pool-stake"]);
+  assert.ok(Math.abs(b.routes[0].sol - 946.1244 * 1.330534 * 0.999) < 1e-9);
+  assert.equal(b.routes[0].enoughReserve, true);
+  assert.equal(bare[1].backing, null); // not read: no routes, no value, but still listed
+  assert.deepEqual(bare[1].routes, []);
+
+  const market = { tokens: { [bsol]: { priceSol: 1.329053, symbol: "bSOL" }, [jito]: { priceSol: 1.25, symbol: "JitoSOL" } }, pools: { [bsol]: [{ name: "bSOL / SOL", reserveUsd: 331040 }] } };
+  const priced = lstItems(holdings, backing, market);
+  assert.equal(priced[0].priced, true);
+  assert.deepEqual(priced[0].routes.map((r) => r.id), ["market", "pool-sol", "pool-stake"]);
+  assert.ok(Math.abs(priced[0].gap - (1.329053 / 1.330534 - 1)) < 1e-12);
+  assert.equal(priced[0].pools.length, 1);
+  assert.deepEqual(priced[1].routes.map((r) => r.id), ["market"]);
 });

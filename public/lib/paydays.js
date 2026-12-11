@@ -223,3 +223,31 @@ export function lstPayday(amount, backing) {
   if (backing?.rate == null || backing?.prevRate == null) return null;
   return amount * (backing.rate - backing.prevRate);
 }
+
+/**
+ * One entry per LST holding, largest first, from what was read on chain (backing: Map mint -> backing) and the
+ * market data from Coingecko ({ tokens, pools }). market may be null when Coingecko didn't answer: the backing, the
+ * latest payday and the stake pool's ways out still stand; only the market price, the gap and the sale route are
+ * missing (and `priced` says so).
+ */
+export function lstItems(holdings, backing, market) {
+  const tokens = market?.tokens || {};
+  const pools = market?.pools || {};
+  return holdings
+    .map((h) => {
+      const b = backing.get(h.mint) || null;
+      const m = tokens[h.mint] || null;
+      return {
+        ...h,
+        backing: b,
+        market: m,
+        priced: m?.priceSol != null,
+        pools: pools[h.mint] || null,
+        solValue: h.amount * (b?.rate ?? m?.priceSol ?? 0),
+        payday: lstPayday(h.amount, b),
+        gap: marketGap(b, m),
+        routes: lstExits(h.amount, b, m),
+      };
+    })
+    .sort((a, b) => b.solValue - a.solValue);
+}
