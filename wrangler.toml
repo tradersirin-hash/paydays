@@ -1,0 +1,27 @@
+name = "paydays"
+main = "src/worker.js"
+compatibility_date = "2026-11-01"
+
+# The page and its scripts; /api/* goes to the Worker.
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+# Every 30 minutes: keep the newest hourly price chunk of the most used currencies fresh.
+[triggers]
+crons = ["*/30 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "paydays"
+database_id = "55cc4958-936d-40db-bd99-2a54311f1fd7"
+
+[vars]
+COINGECKO_PLAN = "pro"
+
+# Secrets (set with `wrangler secret put NAME`, never committed):
+#   COINGECKO_API_KEY   Coingecko API key. Analyst or paid: COINGECKO_PLAN = "pro". Free Demo key: COINGECKO_PLAN = "demo".
+#                       Without a key the Worker uses the keyless public API, slower and with less history.
+#   SOLANA_RPC_URL      A Solana mainnet RPC URL with reward history that serves cloud servers (a keyed endpoint).
+#                       The public endpoint refuses Cloudflare; local runs with Node use it without a key.

@@ -1,0 +1,23 @@
+# Secrets and local config
+.env
+.dev.vars
+.secrets/
+
+# Local runtime
+node_modules/
+.wrangler/
+local/*.sqlite
+local/*.sqlite-*
+
+# Internal notes and submission drafts stay local
+PLAN.md
+STATUS.md
+FOUNDER_STEPS.md
+submission/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor and tool config
+.claude/

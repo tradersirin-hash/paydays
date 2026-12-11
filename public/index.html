@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Paydays: what your staked SOL paid you</title>
+  <meta name="description" content="Staked SOL gets paid every epoch, about once a day. Paste a Solana address: every payday valued in your own currency at the price that hour, what you would get if you needed cash today, and a year-end statement. Data by Coingecko API.">
+  <meta name="theme-color" content="#f6f3ea">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Paydays">
+  <meta property="og:title" content="Paydays: your staked SOL gets paid about once a day">
+  <meta property="og:description" content="Paste a Solana address: every payday in your own money, what you'd get if you needed cash today, and a year-end statement. Read-only. Data by Coingecko API.">
+  <meta property="og:image" content="https://paydays.tradersirin.workers.dev/og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:url" content="https://paydays.tradersirin.workers.dev/">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Paydays: your staked SOL gets paid about once a day">
+  <meta name="twitter:description" content="Every payday in your own money, cash-today options and a year-end statement. Read-only. Data by Coingecko API.">
+  <meta name="twitter:image" content="https://paydays.tradersirin.workers.dev/og.png">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/" aria-label="Paydays home">
+      <svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true"><rect x="3" y="6" width="26" height="22" rx="5" fill="var(--accent)"/><rect x="3" y="6" width="26" height="7" rx="3" fill="var(--accent-ink)"/><circle cx="10" cy="20" r="2.4" fill="var(--paper)"/><circle cx="16" cy="20" r="2.4" fill="var(--paper)"/><circle cx="22" cy="20" r="2.4" fill="var(--paper)" opacity=".45"/><rect x="9" y="3" width="3" height="6" rx="1.5" fill="var(--ink)"/><rect x="20" y="3" width="3" height="6" rx="1.5" fill="var(--ink)"/></svg>
+      <span>Paydays</span>
+    </a>
+    <label class="cur">
+      <span class="sr">Currency</span>
+      <select id="currency" aria-label="Your currency"><option value="usd">USD</option></select>
+    </label>
+  </header>
+
+  <main>
+    <section class="hero" id="hero">
+      <h1>Your staked SOL gets paid <span id="cadence">about once a day</span>.<br><span class="soft">Do you know what it paid you, in your money?</span></h1>
+      <p class="lede">Paste a Solana address. Paydays shows every payday valued at the price that hour, what you would get if you needed cash today, and a year-end statement.</p>
+      <form id="lookup" class="lookup" autocomplete="off">
+        <label for="addr" class="sr">Solana wallet or stake account address</label>
+        <input id="addr" name="addr" spellcheck="false" placeholder="Solana wallet or stake account address" inputmode="text">
+        <button type="submit" class="primary">Show my paydays</button>
+      </form>
+      <div class="alt">
+        <button type="button" id="connect" class="link">Connect a wallet <span class="soft">(read-only, nothing to sign)</span></button>
+        <span class="dot" aria-hidden="true">·</span>
+        <button type="button" id="sample" class="link">Try a sample stake account</button>
+        <span class="dot" aria-hidden="true">·</span>
+        <button type="button" id="sampleLst" class="link">or a sample liquid staking token holder</button>
+      </div>
+      <div id="wallets" class="wallets" hidden></div>
+      <p id="formError" class="error" role="alert" hidden></p>
+    </section>
+
+    <section id="results" hidden aria-live="polite">
+      <div class="who">
+        <div>
+          <div class="label" id="whoLabel">Address</div>
+          <div class="addr mono" id="whoAddr"></div>
+        </div>
+        <button type="button" class="link" id="again">Look up another address</button>
+      </div>
+
+      <article class="card payslip" id="summary">
+        <div class="headline" id="headline"></div>
+        <div class="tiles" id="tiles"></div>
+        <div class="next" id="next"></div>
+        <div class="progress" id="progress" hidden>
+          <div class="bar"><i id="progressBar"></i></div>
+          <div class="ptext" id="progressText"></div>
+        </div>
+      </article>
+
+      <article class="card" id="calendarCard" hidden>
+        <header class="card-h">
+          <h2>Payday calendar</h2>
+          <div class="seg" role="tablist" aria-label="Chart unit">
+            <button type="button" role="tab" data-unit="cur" aria-selected="true" id="unitCur">Value</button>
+            <button type="button" role="tab" data-unit="sol" aria-selected="false">SOL</button>
+          </div>
+        </header>
+        <p class="hint">Each bar is one payday, valued at the SOL price in the hour it landed. Tap a bar for its payslip.</p>
+        <div id="chart" class="chart"></div>
+        <div id="slip" class="slip" hidden></div>
+        <details class="list">
+          <summary>All paydays as a list</summary>
+          <div id="list"></div>
+        </details>
+      </article>
+
+      <article class="card" id="whereCard" hidden>
+        <header class="card-h"><h2>Where did the money come from?</h2></header>
+        <div id="where"></div>
+      </article>
+
+      <article class="card" id="cashCard" hidden>
+        <header class="card-h"><h2>If you needed cash today</h2></header>
+        <p class="hint">What each way out would give you right now, and when. Facts, not advice: no route is ranked.</p>
+        <div id="cash"></div>
+      </article>
+
+      <div id="lsts"></div>
+
+      <article class="card" id="statementCard" hidden>
+        <header class="card-h"><h2 id="statementTitle">Year-end statement</h2></header>
+        <div id="statement"></div>
+        <p class="fine">Not tax advice. Paydays lists what landed and what it was worth at the time; it does not apply any country's tax rules.</p>
+      </article>
+
+      <article class="card" id="emptyCard" hidden>
+        <div id="empty"></div>
+      </article>
+
+      <details class="card how" id="howCard">
+        <summary><h2>How Paydays knows this</h2></summary>
+        <div id="how"></div>
+      </details>
+    </section>
+
+    <section class="explain" id="explain">
+      <div class="three">
+        <div>
+          <h3>Paid every epoch</h3>
+          <p>Solana pays stakers at the end of every epoch, about once a day right now. Paydays reads each payday from the chain and prices it in the hour it landed.</p>
+        </div>
+        <div>
+          <h3>Cash today, in facts</h3>
+          <p>For liquid staking tokens: what backs one token on chain, what the market pays for it, and what each way out gives you now.</p>
+        </div>
+        <div>
+          <h3>Year-end statement</h3>
+          <p>Every payday of the year with its time, amount, price and value, as a CSV or a printable page.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <p class="attr">Prices and market data: <a id="cgLink" href="https://www.coingecko.com/en/api?utm_source=paydays&amp;utm_medium=referral" target="_blank" rel="noopener">Data by Coingecko API</a>. Staking data: read from Solana mainnet.</p>
+    <p>Read-only: Paydays never asks you to sign anything. No sign-up, no cookies; it keeps no record of who looked up what. Not financial or tax advice.</p>
+    <p><a href="https://github.com/tradersirin-hash/paydays" target="_blank" rel="noopener">Source code</a></p>
+  </footer>
+
+  <div class="print-only" id="printSheet"></div>
+</body>
+</html>

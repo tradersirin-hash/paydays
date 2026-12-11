@@ -1,0 +1,960 @@
+// Paydays: the page. Solana mainnet is read through the Paydays server's read-only relay (/api/rpc), because the
+// public endpoint refuses browsers; prices come from the Coingecko API through the same server, which keeps the key.
+
+import { SLOTS_PER_EPOCH, STAKE_PROGRAM, epochInfo, parseAddress, parseStakeAccount, rpc, stakeAccountsOf, stakeState, tokenBalances } from "./lib/solana.js";
+import { MemoryStore, Pacer, RewardReader } from "./lib/rewards.js";
+import { backingOf, lstRegistry, registryInfo } from "./lib/lst.js";
+import { chunksFor, decompose, lstExits, lstPayday, marketGap, mergePoints, nearestPrice, paydaysInYear, statementCsv, stakeStateText, totals, valuePaydays, buildPaydays, DAY } from "./lib/paydays.js";
+import { SAMPLE_LST, SAMPLE_STAKE } from "./lib/samples.js";
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const short = (a) => (a ? `${a.slice(0, 4)}…${a.slice(-4)}` : "");
+const explorer = (a) => `https://explorer.solana.com/address/${a}`;
+const safeStorage = {
+  get(k) {
+    try {
+      return localStorage.getItem(k);
+    } catch {
+      return null;
+    }
+  },
+  set(k, v) {
+    try {
+      localStorage.setItem(k, v);
+    } catch {}
+  },
+};
+
+const RPC_URL = "/api/rpc";
+let SERVER = { solana: "public" }; // from /api/health: "custom" = a keyed endpoint that answers fast
+const HISTORY_DAYS = 90; // at least this far back, and always back to 1 January
+const MAX_EPOCHS = 240;
+
+// ---------- formatting ----------
+
+let CUR = "usd";
+const fmtCur = (v, opts = {}) => {
+  if (v == null || !Number.isFinite(v)) return "–";
+  const abs = Math.abs(v);
+  const digits = opts.digits ?? (abs >= 1000 ? 0 : abs >= 1 ? 2 : abs >= 0.01 ? 2 : 4);
+  try {
+    return new Intl.NumberFormat(undefined, { style: "currency", currency: CUR.toUpperCase(), maximumFractionDigits: digits, minimumFractionDigits: Math.min(digits, 2) }).format(v);
+  } catch {
+    return `${v.toFixed(digits)} ${CUR.toUpperCase()}`;
+  }
+};
+const fmtCompact = (v) => {
+  try {
+    return new Intl.NumberFormat(undefined, { style: "currency", currency: CUR.toUpperCase(), notation: "compact", maximumFractionDigits: 1 }).format(v);
+  } catch {
+    return String(Math.round(v));
+  }
+};
+const fmtSol = (v, d) => {
+  if (v == null || !Number.isFinite(v)) return "–";
+  const abs = Math.abs(v);
+  const digits = d ?? (abs >= 1000 ? 2 : abs >= 10 ? 3 : abs >= 0.01 ? 4 : 6);
+  return `${v.toLocaleString(undefined, { maximumFractionDigits: digits, minimumFractionDigits: Math.min(digits, 2) })} SOL`;
+};
+const fmtNum = (v, d = 6) => (v == null ? "–" : v.toLocaleString(undefined, { maximumFractionDigits: d }));
+const fmtPct = (v, d = 2) => (v == null ? "–" : `${v >= 0 ? "+" : "−"}${Math.abs(v * 100).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d })}%`);
+const fmtUsd = (v) => (v == null ? "–" : new Intl.NumberFormat(undefined, { style: "currency", currency: "USD", notation: v >= 1e6 ? "compact" : "standard", maximumFractionDigits: v >= 1e6 ? 1 : 0 }).format(v));
+const fmtDate = (sec, withTime = true) =>
+  sec == null ? "–" : new Intl.DateTimeFormat(undefined, withTime ? { weekday: "short", day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" } : { day: "numeric", month: "short", year: "numeric" }).format(new Date(sec * 1000));
+const fmtUtcHour = (sec) => (sec == null ? "–" : `${new Date(sec * 1000).toISOString().slice(0, 16).replace("T", " ")} UTC`);
+const fmtDur = (ms) => {
+  if (ms == null || ms < 0) return "soon";
+  const h = Math.floor(ms / 3600e3);
+  const m = Math.floor((ms % 3600e3) / 60e3);
+  return h >= 24 ? `${Math.floor(h / 24)} d ${h % 24} h` : h > 0 ? `${h} h ${m} min` : `${m} min`;
+};
+
+// ---------- state ----------
+
+const S = {
+  run: 0,
+  abort: null,
+  address: null,
+  info: null,
+  clock: null,
+  slotMs: 400,
+  epochs: new Map(),
+  plan: [],
+  read: 0,
+  paused: null,
+  points: [],
+  chunks: new Map(),
+  nowPx: null,
+  lst: null,
+  unit: "cur",
+  selected: null,
+  rpcCalls: {},
+  cgCalls: new Map(),
+};
+
+const rpcOpts = {
+  fetchImpl: (u, init) => {
+    try {
+      const m = JSON.parse(init.body).method;
+      S.rpcCalls[m] = (S.rpcCalls[m] || 0) + 1;
+    } catch {}
+    return fetch(u, init);
+  },
+};
+
+function noteCalls(calls) {
+  for (const c of calls || []) {
+    const cur = S.cgCalls.get(c.endpoint) || { live: 0, cached: 0 };
+    cur.live += c.live || 0;
+    cur.cached += c.cached || 0;
+    S.cgCalls.set(c.endpoint, cur);
+  }
+}
+
+async function api(path) {
+  const r = await fetch(path);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.message || `HTTP ${r.status}`);
+  noteCalls(j.calls);
+  return j;
+}
+
+// ---------- store: finished epochs stay in this browser ----------
+
+class LocalStore extends MemoryStore {
+  constructor() {
+    super();
+    this.loaded = new Set();
+    this.dirty = new Set();
+    try {
+      Object.assign(this.times, JSON.parse(safeStorage.get("pd1:t") || "{}"));
+    } catch {}
+  }
+  load(a) {
+    if (this.loaded.has(a)) return;
+    this.loaded.add(a);
+    try {
+      const saved = JSON.parse(safeStorage.get(`pd1:r:${a}`) || "{}");
+      this.rewards[a] = { ...saved, ...(this.rewards[a] || {}) };
+    } catch {}
+  }
+  seed(snapshot) {
+    for (const [a, m] of Object.entries(snapshot.rewards || {})) {
+      this.load(a);
+      this.rewards[a] = { ...m, ...this.rewards[a] };
+    }
+    for (const [e, t] of Object.entries(snapshot.times || {})) if (!this.times[e]) this.times[e] = t;
+  }
+  reward(a, e) {
+    this.load(a);
+    return super.reward(a, e);
+  }
+  putReward(a, e, row) {
+    this.load(a);
+    super.putReward(a, e, row);
+    this.dirty.add(a);
+    this.flush();
+  }
+  putTime(e, t) {
+    super.putTime(e, t);
+    this.dirty.add("#t");
+    this.flush();
+  }
+  flush() {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => {
+      for (const a of this.dirty) {
+        if (a === "#t") safeStorage.set("pd1:t", JSON.stringify(this.times));
+        else safeStorage.set(`pd1:r:${a}`, JSON.stringify(this.rewards[a] || {}));
+      }
+      this.dirty.clear();
+    }, 800);
+  }
+}
+const store = new LocalStore();
+let sampleLoaded = null;
+function loadSample() {
+  sampleLoaded ||= fetch("/data/sample.json")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((snap) => {
+      if (snap) store.seed(snap);
+      measureSlotMs();
+      return snap;
+    })
+    .catch(() => null);
+  return sampleLoaded;
+}
+
+/** Recent slot time from the newest epoch anchors we know. It changes: slots took about 400 ms until mid-2026
+ * and about 214 ms since November 2026, so epochs went from about two days to about one. */
+function measureSlotMs() {
+  const anchors = Object.entries(store.times)
+    .map(([e, t]) => [Number(e), t[0], t[1]])
+    .sort((a, b) => b[0] - a[0]);
+  if (anchors.length < 2) return;
+  const a = anchors[Math.min(anchors.length - 1, 5)];
+  const b = anchors[0];
+  const ms = ((b[2] - a[2]) * 1000) / (b[1] - a[1]);
+  if (ms > 100 && ms < 800) S.slotMs = ms;
+  const hours = (SLOTS_PER_EPOCH * S.slotMs) / 3600e3;
+  $("cadence").textContent = hours < 30 ? "about once a day" : hours < 42 ? `about every ${Math.round(hours)} hours` : "about every two days";
+}
+
+/** The first epoch paid at or after `sec`, from the payday times we know; older ones are estimated. */
+function epochFrom(sec, lastPaid) {
+  const known = Object.entries(store.times)
+    .map(([e, t]) => [Number(e), t[1]])
+    .sort((a, b) => a[0] - b[0]);
+  const after = known.find(([, t]) => t >= sec);
+  if (after && after !== known[0]) return after[0];
+  const [e0, t0] = known[0] || [lastPaid, Date.now() / 1000];
+  return e0 - Math.ceil((t0 - sec) / ((SLOTS_PER_EPOCH * (known.length ? 0.4 : S.slotMs / 1000)) || 1));
+}
+
+// ---------- currency ----------
+
+const REGION_CUR = { TR: "try", US: "usd", GB: "gbp", IN: "inr", NG: "ngn", BR: "brl", JP: "jpy", KR: "krw", ID: "idr", PH: "php", VN: "vnd", MX: "mxn", AR: "ars", CA: "cad", AU: "aud", NZ: "nzd", CH: "chf", CN: "cny", HK: "hkd", TW: "twd", SG: "sgd", MY: "myr", TH: "thb", PK: "pkr", BD: "bdt", LK: "lkr", ZA: "zar", AE: "aed", SA: "sar", KW: "kwd", BH: "bhd", IL: "ils", PL: "pln", CZ: "czk", HU: "huf", SE: "sek", NO: "nok", DK: "dkk", UA: "uah", GE: "gel", CL: "clp" };
+const EURO = new Set(["DE", "FR", "ES", "IT", "NL", "BE", "AT", "PT", "IE", "FI", "GR", "SK", "SI", "LT", "LV", "EE", "LU", "MT", "CY", "HR"]);
+function guessCurrency() {
+  for (const lang of navigator.languages || [navigator.language || ""]) {
+    const region = (lang.split("-")[1] || "").toUpperCase();
+    if (EURO.has(region)) return "eur";
+    if (REGION_CUR[region]) return REGION_CUR[region];
+  }
+  return "usd";
+}
+
+async function loadCurrencies() {
+  const sel = $("currency");
+  try {
+    const { currencies } = await api("/api/currencies");
+    sel.innerHTML = currencies
+      .sort((a, b) => a.code.localeCompare(b.code))
+      .map((c) => `<option value="${esc(c.code)}">${esc(c.code.toUpperCase())} · ${esc(c.name)}</option>`)
+      .join("");
+  } catch {
+    /* keep USD only */
+  }
+  if (![...sel.options].some((o) => o.value === CUR)) {
+    const o = document.createElement("option");
+    o.value = CUR;
+    o.textContent = CUR.toUpperCase();
+    sel.append(o);
+  }
+  sel.value = CUR;
+}
+
+// ---------- lookup ----------
+
+function setHash() {
+  const h = new URLSearchParams();
+  if (S.address) h.set("a", S.address);
+  h.set("c", CUR);
+  history.replaceState(null, "", `#${h}`);
+}
+
+function showError(msg) {
+  const el = $("formError");
+  el.textContent = msg;
+  el.hidden = !msg;
+}
+
+async function lookup(raw) {
+  const address = parseAddress(raw);
+  if (!address) return showError("That doesn't look like a Solana address. It is 32 to 44 letters and digits, like the one in your wallet's Receive screen.");
+  showError("");
+  S.abort?.abort();
+  const run = ++S.run;
+  const abort = new AbortController();
+  Object.assign(S, { abort, address, info: null, clock: null, epochs: new Map(), plan: [], read: 0, paused: null, lst: null, selected: null, rpcCalls: {}, cgCalls: new Map(), offline: false });
+  $("addr").value = address;
+  setHash();
+  $("hero").hidden = true;
+  $("explain").hidden = true;
+  $("results").hidden = false;
+  $("whoAddr").textContent = address;
+  $("whoLabel").textContent =
+    address === SAMPLE_STAKE ? "Sample: a stake account owned by a stake pool program (public, not a person)" : address === SAMPLE_LST ? "Sample: a DEX liquidity pool that holds bSOL (owned by a program, not a person)" : "Address";
+  for (const id of ["calendarCard", "whereCard", "cashCard", "statementCard", "emptyCard"]) $(id).hidden = true;
+  $("lsts").innerHTML = "";
+  $("headline").innerHTML = `<span class="soft">Reading this address on Solana…</span>`;
+  $("tiles").innerHTML = "";
+  $("next").innerHTML = "";
+  $("progress").hidden = true;
+  window.scrollTo({ top: 0, behavior: "smooth" });
+
+  await loadSample();
+  const pricesReady = loadNowPrice();
+  try {
+    const [clock, acc] = await Promise.all([epochInfo(RPC_URL, rpcOpts), rpc(RPC_URL, "getAccountInfo", [address, { encoding: "jsonParsed", commitment: "confirmed" }], rpcOpts)]);
+    if (run !== S.run) return;
+    S.clock = { ...clock, at: Date.now() };
+    const value = acc?.value || null;
+    let stakeAccounts = [];
+    let lsts = [];
+    let kind = value ? "wallet" : "empty";
+    if (value?.owner === STAKE_PROGRAM) {
+      kind = "stake";
+      const s = parseStakeAccount(address, value);
+      if (s) stakeAccounts = [s];
+    } else if (value?.owner === "Vote111111111111111111111111111111111111111") {
+      kind = "vote";
+    } else {
+      const [st, tokens, reg] = await Promise.all([stakeAccountsOf(RPC_URL, address, rpcOpts), tokenBalances(RPC_URL, address, rpcOpts), lstRegistry()]);
+      stakeAccounts = st;
+      lsts = tokens.filter((t) => reg.has(t.mint)).map((t) => ({ ...t, kind: reg.get(t.mint).kind }));
+    }
+    if (run !== S.run) return;
+    stakeAccounts.forEach((s) => (s.state = stakeState(s, clock.epoch)));
+    stakeAccounts.sort((a, b) => b.lamports - a.lamports);
+    S.info = { kind, stakeAccounts, lsts, solBalance: value && value.owner !== STAKE_PROGRAM ? value.lamports / 1e9 : null };
+  } catch (e) {
+    if (run !== S.run) return;
+    const snap = address === SAMPLE_STAKE ? await loadSample() : null;
+    if (!snap?.info) {
+      $("headline").innerHTML =
+        e?.status === 503
+          ? `<span class="neg">Live Solana reads are unavailable on this server right now.</span> <button class="btn" id="offlineSample" type="button">See the sample instead</button>`
+          : `<span class="neg">Solana didn't answer (${esc(e.message)}). Please try again in a minute.</span>`;
+      if ($("offlineSample")) $("offlineSample").onclick = () => lookup(SAMPLE_STAKE);
+      return;
+    }
+    // live reads are unavailable: show the sample from its saved snapshot, and say so
+    const elapsed = Date.now() - snap.clock.at;
+    const idx = snap.clock.slotIndex + Math.floor(elapsed / S.slotMs);
+    S.clock = { ...snap.clock, epoch: snap.clock.epoch + Math.floor(idx / SLOTS_PER_EPOCH), slotIndex: idx % SLOTS_PER_EPOCH, at: Date.now(), estimated: true };
+    S.info = { kind: "stake", stakeAccounts: [{ ...snap.info, state: "active" }], lsts: [], solBalance: null, snapshot: snap.readAt };
+    S.offline = true;
+  }
+
+  const { stakeAccounts, lsts, kind } = S.info;
+  if (!stakeAccounts.length && !lsts.length) {
+    renderEmpty(kind);
+    return;
+  }
+  if (lsts.length) loadLsts(run);
+  await pricesReady;
+  if (stakeAccounts.length && S.offline) {
+    const snap = await loadSample();
+    for (const [e, row] of Object.entries(snap.rewards[SAMPLE_STAKE])) S.epochs.set(Number(e), { results: { [SAMPLE_STAKE]: row }, time: store.time(Number(e)) || null });
+    const nowSec = Math.floor(Date.now() / 1000);
+    await loadChunks(historyStart(nowSec), nowSec);
+    render();
+  } else if (stakeAccounts.length) await readPaydays(run, abort.signal);
+  else render();
+}
+
+function renderEmpty(kind) {
+  $("headline").innerHTML = "Nothing staked here yet.";
+  $("emptyCard").hidden = false;
+  const why =
+    kind === "vote"
+      ? "This is a validator's vote account. Paste the wallet that holds the stake, or a stake account address."
+      : kind === "empty"
+        ? "This address has no account on Solana mainnet yet."
+        : "Paydays found no stake accounts that this address controls, and no liquid staking tokens (like JitoSOL, mSOL or jupSOL) in it.";
+  $("empty").innerHTML = `<p>${why}</p><p class="hint">Staked SOL from a wallet app's "Stake" button lives in stake accounts that the wallet controls; Paydays finds those. If you staked with an exchange, the exchange holds the stake, not your wallet.</p><button class="btn" id="trySample" type="button">See a sample instead</button>`;
+  $("trySample").onclick = () => lookup(SAMPLE_STAKE);
+  renderHow();
+}
+
+// ---------- prices ----------
+
+async function loadNowPrice() {
+  try {
+    const j = await api(`/api/now?currency=${CUR}`);
+    S.nowPx = j.sol;
+  } catch {
+    S.nowPx = null;
+  }
+}
+
+async function loadChunks(fromSec, toSec) {
+  const need = chunksFor([fromSec, toSec]);
+  const all = [];
+  for (let k = need[0]; k <= need[need.length - 1]; k++) all.push(k);
+  const missing = all.filter((k) => !S.chunks.has(`${CUR}:${k}`));
+  await Promise.all(
+    missing.map(async (k) => {
+      try {
+        const j = await api(`/api/prices/solana/${CUR}/${k}`);
+        S.chunks.set(`${CUR}:${k}`, j);
+      } catch (e) {
+        console.warn("price chunk", k, e.message);
+      }
+    }),
+  );
+  S.points = mergePoints(all.map((k) => S.chunks.get(`${CUR}:${k}`)).filter(Boolean));
+}
+
+// ---------- paydays ----------
+
+function historyStart(nowSec) {
+  const y = new Date(nowSec * 1000).getUTCFullYear();
+  return Math.min(Date.UTC(y, 0, 1) / 1000, nowSec - HISTORY_DAYS * DAY) - 3 * DAY;
+}
+
+async function readPaydays(run, signal) {
+  const { clock } = S;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const startSec = historyStart(nowSec);
+  const lastPaid = clock.epoch - 1;
+  const firstWanted = Math.min(lastPaid, epochFrom(startSec, lastPaid));
+  const accounts = S.info.stakeAccounts.map((s) => s.address);
+  const firstEarning = Math.min(...S.info.stakeAccounts.map((s) => (s.activationEpoch == null ? lastPaid : s.activationEpoch + 1)));
+  const lowest = Math.max(firstWanted, firstEarning, lastPaid - MAX_EPOCHS + 1);
+  S.plan = [];
+  for (let e = lastPaid; e >= lowest; e--) S.plan.push(e);
+  S.read = 0;
+  await loadChunks(startSec, nowSec);
+  if (run !== S.run) return;
+  render();
+  const fast = SERVER.solana === "custom";
+  const reader = new RewardReader({ url: RPC_URL, store, fetchImpl: rpcOpts.fetchImpl, rewardPacer: fast ? new Pacer(6, 110) : new Pacer(4, 2600), timePacer: fast ? new Pacer(8, 110) : new Pacer(8, 1100) });
+  try {
+    await reader.read(accounts, S.plan, {
+      signal,
+      concurrency: fast ? 3 : 1, // a keyed endpoint takes a few reads at once; the public one wants them one by one
+      settled: (e) => e < lastPaid || clock.slotIndex > 20000,
+      onEpoch: (e, results, time) => {
+        if (run !== S.run) return;
+        S.epochs.set(e, { results, time });
+        S.read++;
+        scheduleRender();
+      },
+    });
+  } catch (e) {
+    if (e?.name === "AbortError" || run !== S.run) return;
+    S.paused = e.message;
+  }
+  if (run === S.run) render();
+}
+
+let renderTimer = null;
+function scheduleRender() {
+  if (renderTimer) return;
+  renderTimer = setTimeout(() => {
+    renderTimer = null;
+    render();
+  }, 250);
+}
+
+function currentPaydays() {
+  return valuePaydays(buildPaydays(S.epochs, S.slotMs), S.points);
+}
+
+// ---------- render ----------
+
+function render() {
+  if (!S.info) return;
+  const paydays = S.info.stakeAccounts.length ? currentPaydays() : [];
+  renderSummary(paydays);
+  if (S.info.stakeAccounts.length) {
+    renderCalendar(paydays);
+    renderWhere(paydays);
+    renderStakeCash();
+    renderStatement(paydays);
+  }
+  renderLsts();
+  renderHow();
+}
+
+function renderSummary(paydays) {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const t = totals(paydays, nowSec);
+  const year = new Date().getUTCFullYear();
+  const loading = S.plan.length && S.read < S.plan.length;
+  const staked = S.info.stakeAccounts.reduce((s, a) => s + a.lamports, 0) / 1e9;
+  const px = S.nowPx?.[CUR];
+  if (S.info.stakeAccounts.length) {
+    if (!paydays.length) {
+      $("headline").innerHTML = loading ? `<span class="soft">Reading your paydays from Solana, newest first…</span>` : `${fmtSol(staked)} staked, but no paydays in this period yet.`;
+    } else {
+      const y = t.year;
+      const noPrices = !S.points.length;
+      $("headline").innerHTML = noPrices
+        ? `Staking paid you <b>${fmtSol(y.count ? y.sol : t.all.sol)}</b> ${y.count ? `in ${year}${loading ? " so far" : ""}` : `over the last ${t.all.count} paydays`}. <span class="soft">Prices from Coingecko didn't load just now, so values in ${esc(CUR.toUpperCase())} are missing; please try again in a minute.</span>`
+        : y.count > 0
+          ? `Staking paid you <b>${fmtSol(y.sol)}</b> in ${year}${loading ? " so far" : ""}: <b>${fmtCur(y.value)}</b> at the price each payday landed.`
+          : `Staking paid you <b>${fmtSol(t.all.sol)}</b> over the last ${t.all.count} paydays: <b>${fmtCur(t.all.value)}</b> when they landed.`;
+    }
+    const tile = (k, x) => `<div class="tile"><div class="k">${k}</div><div class="v">${x.count ? fmtCur(x.value) : "–"}</div><div class="s">${x.count ? `${fmtSol(x.sol)} · ${x.count} payday${x.count === 1 ? "" : "s"}` : "no paydays"}</div></div>`;
+    $("tiles").innerHTML = tile("Last 7 days", t.week) + tile(new Intl.DateTimeFormat(undefined, { month: "long" }).format(new Date()), t.month) + tile(`${year}`, t.year);
+  } else {
+    const lp = S.lst ? S.lst.items.reduce((s, x) => s + (x.payday ?? 0), 0) : null;
+    $("headline").innerHTML = S.lst
+      ? `No native stake here; your ${S.info.lsts.length} liquid staking token${S.info.lsts.length === 1 ? "" : "s"} earned <b>${fmtSol(lp)}</b> at the latest payday${px ? `: <b>${fmtCur(lp * px)}</b>` : ""}. ${S.info.lsts.length === 1 ? "Its paydays are" : "Their paydays are"} built into the token's value.`
+      : `<span class="soft">Reading your liquid staking tokens…</span>`;
+    $("tiles").innerHTML = "";
+  }
+  // next payday
+  if (S.clock) {
+    const eta = S.clock.at + (S.clock.slotsInEpoch - S.clock.slotIndex) * S.slotMs;
+    $("next").innerHTML = (S.offline ? `<span class="flag" style="display:block;margin:0 0 8px">Live Solana reads are unavailable right now: this sample is shown from a snapshot read from mainnet on ${esc(fmtDate(Date.parse(S.info.snapshot) / 1000))}.</span>` : "") + `Next payday in <b>${fmtDur(eta - Date.now())}</b> · around ${esc(fmtDate(eta / 1000))} <span class="soft">(epoch ${S.clock.epoch} ends)</span>${staked && px ? ` · your stake: ${fmtSol(staked)} = ${fmtCur(staked * px)} now` : ""}`;
+  }
+  // progress
+  const prog = $("progress");
+  if (S.plan.length && (loading || S.paused)) {
+    prog.hidden = false;
+    const pct = Math.round((100 * S.read) / S.plan.length);
+    $("progressBar").style.width = `${pct}%`;
+    $("progressText").innerHTML = S.paused
+      ? `Paused after ${S.read} of ${S.plan.length} epochs: the public Solana endpoint is busy. <button class="link" id="resume" type="button">Resume</button>`
+      : `Reading paydays from Solana, newest first: ${S.read} of ${S.plan.length} epochs. ${SERVER.solana === "custom" ? "" : "The free public endpoint answers about one every 2–3 seconds; "}what's read is kept, so it's never read twice.`;
+    if (S.paused) $("resume").onclick = () => lookup(S.address);
+  } else prog.hidden = true;
+}
+
+function renderCalendar(paydays) {
+  $("calendarCard").hidden = false;
+  const list = [...paydays].filter((p) => p.time != null).sort((a, b) => a.time - b.time);
+  const W = 900;
+  const H = 210;
+  const pad = { l: 56, r: 8, t: 10, b: 26 };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const from = Math.min(list[0]?.time ?? nowSec, nowSec - 30 * DAY);
+  const to = nowSec + DAY;
+  const x = (t) => pad.l + ((t - from) / (to - from)) * (W - pad.l - pad.r);
+  const val = (p) => (S.unit === "sol" ? p.sol : p.value ?? 0);
+  const max = Math.max(...list.map(val), 1e-12);
+  const y = (v) => H - pad.b - (v / max) * (H - pad.t - pad.b);
+  const bw = Math.max(2, Math.min(14, ((W - pad.l - pad.r) / Math.max(list.length, 1)) * 0.7));
+  let g = "";
+  for (let i = 1; i <= 3; i++) {
+    const v = (max * i) / 3;
+    g += `<line class="gl" x1="${pad.l}" x2="${W - pad.r}" y1="${y(v)}" y2="${y(v)}"/><text class="ax" x="${pad.l - 6}" y="${y(v) + 4}" text-anchor="end">${esc(S.unit === "sol" ? fmtNum(v, 3) : fmtCompact(v))}</text>`;
+  }
+  // month ticks
+  const d = new Date(from * 1000);
+  let m = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+  let ticks = "";
+  while (m.getTime() / 1000 < to) {
+    const tx = x(m.getTime() / 1000);
+    ticks += `<line class="gl" x1="${tx}" x2="${tx}" y1="${H - pad.b}" y2="${H - pad.b + 4}"/><text class="ax" x="${tx + 3}" y="${H - 8}">${esc(new Intl.DateTimeFormat(undefined, { month: "short" }).format(m))}</text>`;
+    m = new Date(Date.UTC(m.getUTCFullYear(), m.getUTCMonth() + 1, 1));
+  }
+  const bars = list
+    .map((p) => {
+      const v = val(p);
+      const h = Math.max(1.5, H - pad.b - y(v));
+      const cls = `b${p.value == null && S.unit === "cur" ? " dim" : ""}${S.selected === p.epoch ? " on" : ""}`;
+      return `<rect class="${cls}" data-e="${p.epoch}" x="${x(p.time) - bw / 2}" y="${H - pad.b - h}" width="${bw}" height="${h}" rx="1.5"><title>${esc(fmtDate(p.time, false))}: ${esc(fmtSol(p.sol))}${p.value != null ? ` = ${esc(fmtCur(p.value))}` : ""}</title></rect>`;
+    })
+    .join("");
+  $("chart").innerHTML = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Paydays over time">${g}<line class="gl" x1="${pad.l}" x2="${W - pad.r}" y1="${H - pad.b}" y2="${H - pad.b}"/>${ticks}${bars}</svg>`;
+  $("chart").querySelectorAll("rect.b").forEach((r) => (r.onclick = () => selectPayday(Number(r.dataset.e))));
+  if (S.selected == null && paydays.length) S.selected = paydays[0].epoch;
+  renderSlip(paydays);
+  // list
+  const rows = paydays
+    .map((p) => `<tr data-e="${p.epoch}"><td>${esc(fmtDate(p.time, false))}</td><td class="r">${esc(fmtSol(p.sol))}</td><td class="r">${esc(p.price != null ? fmtCur(p.price) : "–")}</td><td class="r">${esc(fmtCur(p.value))}</td><td class="r soft">${p.epoch}</td></tr>`)
+    .join("");
+  $("list").innerHTML = `<div class="scroll"><table><thead><tr><th>Landed</th><th class="r">Received</th><th class="r">SOL price then</th><th class="r">Worth then</th><th class="r">Epoch</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  $("list").querySelectorAll("tr[data-e]").forEach((r) => (r.onclick = () => selectPayday(Number(r.dataset.e))));
+}
+
+function selectPayday(epoch) {
+  S.selected = epoch;
+  render();
+  $("slip").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+function renderSlip(paydays) {
+  const p = paydays.find((x) => x.epoch === S.selected);
+  const el = $("slip");
+  if (!p) return (el.hidden = true);
+  el.hidden = false;
+  const px = S.nowPx?.[CUR];
+  const accts = p.accounts
+    .map((a) => `<a href="${explorer(a.account)}" target="_blank" rel="noopener" class="mono">${esc(short(a.account))}</a> +${esc(fmtSol(a.lamports / 1e9, 9))}${a.commission != null ? ` <span class="soft">(validator kept ${a.commission}%)</span>` : ""}`)
+    .join("<br>");
+  el.innerHTML = `<h3>Payslip · ${esc(fmtDate(p.time))}</h3>
+  <dl class="kv">
+    <dt>Received</dt><dd><b>+${esc(fmtSol(p.sol, 9))}</b></dd>
+    <dt>SOL price that hour</dt><dd>${p.price != null ? `${esc(fmtCur(p.price))} <span class="soft">(Coingecko hourly point at ${esc(fmtUtcHour(p.priceAt))})</span>` : "not loaded"}</dd>
+    <dt>Worth when it landed</dt><dd><b>${esc(fmtCur(p.value))}</b></dd>
+    <dt>Worth today</dt><dd>${px ? esc(fmtCur(p.sol * px)) : "–"}</dd>
+    <dt>Stake after this payday</dt><dd>${esc(fmtSol(p.balanceAfter))}</dd>
+    <dt>Paid for</dt><dd>Epoch ${p.epoch} <span class="soft">· landed in slot ${p.accounts[0].slot.toLocaleString()} (getInflationReward)</span></dd>
+    <dt>Stake account${p.accounts.length > 1 ? "s" : ""}</dt><dd>${accts}</dd>
+  </dl>`;
+}
+
+function renderWhere(paydays) {
+  const year = new Date().getUTCFullYear();
+  let run = paydaysInYear(paydays, year);
+  let label = `${year}`;
+  if (run.length < 3) {
+    run = paydays;
+    label = `the last ${paydays.length} paydays`;
+  }
+  const px = S.nowPx?.[CUR];
+  const d = decompose(run, px);
+  if (!d) return ($("whereCard").hidden = true);
+  const reading = !S.offline && !S.paused && S.read < S.plan.length;
+  $("whereCard").hidden = false;
+  const nowSol = S.info.stakeAccounts.reduce((s, a) => s + a.lamports, 0) / 1e9;
+  const moved = nowSol - d.startSol - d.earnedSol; // stake added or taken out other than paydays
+  const movedVal = moved * px;
+  const endNow = nowSol * px;
+  const sign = (v) => (v >= 0 ? "pos" : "neg");
+  const plus = (v) => `${v >= 0 ? "+" : "−"}${fmtCur(Math.abs(v))}`;
+  const priceMove = d.priceStart + d.priceNew;
+  const rows = [
+    [reading ? "Your stake at the oldest payday read so far" : `Your stake at the first payday of ${label}`, `${fmtSol(d.startSol)} × ${fmtCur(d.p0)} on ${fmtDate(d.from, false)}`, fmtCur(d.start), ""],
+    [`Staking paid you`, `${fmtSol(d.earnedSol)} over ${d.count} paydays, each at the price the hour it landed`, plus(d.income), sign(d.income)],
+    [`SOL's price moved`, `from ${fmtCur(d.p0)} to ${fmtCur(px)} per SOL, on your stake and on what staking added`, plus(priceMove), sign(priceMove)],
+  ];
+  if (Math.abs(moved) > 1e-6) rows.push([moved > 0 ? "Stake you added" : "Stake taken out", `${fmtSol(Math.abs(moved))} that didn't come from paydays, at today's price`, plus(movedVal), sign(movedVal)]);
+  const parts = [
+    ["Staking", Math.max(0, d.income), "var(--accent)"],
+    ["Price", Math.abs(priceMove), priceMove >= 0 ? "var(--bar-dim)" : "var(--neg)"],
+  ];
+  const tot = parts.reduce((s, p) => s + p[1], 0) || 1;
+  $("where").innerHTML = `<p class="hint">In ${esc(CUR.toUpperCase())}, your stake changed for two reasons: staking paid you more SOL, and SOL's price moved. Here they are apart.${reading ? " <b>Still reading older paydays</b>, so this starts later than it will." : ""}</p>
+  <div class="flow">${rows.map(([a, b, c, cls]) => `<div class="row"><div class="lbl">${esc(a)}<small>${esc(b)}</small></div><div class="amt ${cls}">${esc(c)}</div></div>`).join("")}
+  <div class="row total"><div class="lbl">Your stake today<small>${esc(fmtSol(nowSol))} × ${esc(fmtCur(px))}</small></div><div class="amt">${esc(fmtCur(endNow))}</div></div></div>
+  <div class="stack" aria-hidden="true">${parts.map(([, v, c]) => `<i style="width:${(100 * v) / tot}%;background:${c}"></i>`).join("")}</div>
+  <p class="fine">Staking added ${esc(fmtCur(d.income))}; the price move ${priceMove >= 0 ? "added" : "took away"} ${esc(fmtCur(Math.abs(priceMove)))}. Paydays only count what landed in the stake accounts this address controls now.</p>`;
+}
+
+function renderStakeCash() {
+  const accts = S.info.stakeAccounts;
+  if (!accts.length) return;
+  $("cashCard").hidden = false;
+  const px = S.nowPx?.[CUR];
+  const eta = S.clock.at + (S.clock.slotsInEpoch - S.clock.slotIndex) * S.slotMs;
+  const by = (st) => accts.filter((a) => a.state === st).reduce((s, a) => s + a.lamports / 1e9, 0);
+  const earning = by("active") + by("activating");
+  const unstaking = by("deactivating");
+  const free = by("inactive");
+  const route = (t, when, sol, note) => `<div class="route"><div><div class="t">${t}</div><div class="when">${when}</div></div><div class="get">${esc(fmtSol(sol))}<small>${px ? esc(fmtCur(sol * px)) : ""}</small></div>${note ? `<div class="note">${note}</div>` : ""}</div>`;
+  let html = `<h3 style="margin:8px 0 4px;font-size:16px">Natively staked SOL</h3><div class="routes">`;
+  if (earning > 0)
+    html += route(
+      "Unstake, then withdraw",
+      `Free to withdraw after the next payday: in about ${esc(fmtDur(eta - Date.now()))}, around ${esc(fmtDate(eta / 1000))}`,
+      earning,
+      "Staked SOL is not sold on a market: you unstake it (no fee from the network), and it stops earning at the epoch's end. The network lets at most about 9% of all stake stop per epoch, so in rare busy times it takes an epoch or two longer.",
+    );
+  if (unstaking > 0) html += route("Already unstaking", `Withdrawable after the next payday, around ${esc(fmtDate(eta / 1000))}`, unstaking, "");
+  if (free > 0) html += route("Not staked any more", "Can be withdrawn to the wallet now", free, "");
+  html += `</div><div class="scroll" style="margin-top:12px"><table><thead><tr><th>Stake account</th><th>Status</th><th class="r">SOL</th><th class="r">Worth now</th></tr></thead><tbody>${accts
+    .map((a) => `<tr><td><a class="mono" href="${explorer(a.address)}" target="_blank" rel="noopener">${esc(short(a.address))}</a></td><td>${esc(stakeStateText(a.state))}</td><td class="r">${esc(fmtSol(a.lamports / 1e9))}</td><td class="r">${px ? esc(fmtCur((a.lamports / 1e9) * px)) : "–"}</td></tr>`)
+    .join("")}</tbody></table></div>`;
+  $("cash").innerHTML = html;
+}
+
+function renderStatement(paydays) {
+  const year = new Date().getUTCFullYear();
+  const rows = paydaysInYear(paydays, year);
+  $("statementCard").hidden = false;
+  $("statementTitle").textContent = `${year} statement`;
+  const loading = S.plan.length && S.read < S.plan.length;
+  const px = S.nowPx?.[CUR];
+  const months = new Map();
+  for (const p of rows) {
+    const k = new Date(p.time * 1000).getUTCMonth();
+    const m = months.get(k) || { count: 0, sol: 0, value: 0 };
+    m.count++;
+    m.sol += p.sol;
+    m.value += p.value ?? 0;
+    months.set(k, m);
+  }
+  const sol = rows.reduce((s, p) => s + p.sol, 0);
+  const value = rows.reduce((s, p) => s + (p.value ?? 0), 0);
+  const mName = (k) => new Intl.DateTimeFormat(undefined, { month: "long", timeZone: "UTC" }).format(new Date(Date.UTC(year, k, 1)));
+  $("statement").innerHTML = `<p>${rows.length} paydays from 1 January to today (UTC): <b>${esc(fmtSol(sol))}</b>, worth <b>${esc(fmtCur(value))}</b> when they landed${px ? `, ${esc(fmtCur(sol * px))} at today's price` : ""}.${loading ? ` <span class="soft">Still reading older paydays: the statement fills in as they arrive.</span>` : ""}</p>
+  <div class="scroll"><table><thead><tr><th>Month (UTC)</th><th class="r">Paydays</th><th class="r">SOL received</th><th class="r">Worth when received</th></tr></thead><tbody>${[...months.entries()]
+    .sort((a, b) => b[0] - a[0])
+    .map(([k, m]) => `<tr><td>${esc(mName(k))}</td><td class="r">${m.count}</td><td class="r">${esc(fmtSol(m.sol))}</td><td class="r">${esc(fmtCur(m.value))}</td></tr>`)
+    .join("")}</tbody></table></div>
+  <div class="btns"><button class="btn" id="csv" type="button">Download CSV</button><button class="btn" id="print" type="button">Print statement</button></div>`;
+  $("csv").onclick = () => {
+    const blob = new Blob([statementCsv(paydays, CUR, year)], { type: "text/csv" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `paydays-${year}-${CUR}-${S.address.slice(0, 6)}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
+  $("print").onclick = () => {
+    printSheet(paydays, year);
+    window.print();
+  };
+}
+
+function printSheet(paydays, year) {
+  const rows = [...paydaysInYear(paydays, year)].sort((a, b) => a.epoch - b.epoch);
+  const sol = rows.reduce((s, p) => s + p.sol, 0);
+  const value = rows.reduce((s, p) => s + (p.value ?? 0), 0);
+  $("printSheet").innerHTML = `<h1>Staking income statement, ${year}</h1>
+  <p>Address ${esc(S.address)} · ${rows.length} paydays · ${esc(fmtSol(sol, 9))} · ${esc(fmtCur(value))} (${esc(CUR.toUpperCase())}, at the SOL price in the hour each payday landed)</p>
+  <table><thead><tr><th>Paid at (UTC)</th><th>Epoch</th><th>SOL received</th><th>SOL price (${esc(CUR.toUpperCase())})</th><th>Value (${esc(CUR.toUpperCase())})</th></tr></thead><tbody>${rows
+    .map((p) => `<tr><td>${esc(new Date(p.time * 1000).toISOString().slice(0, 16).replace("T", " "))}</td><td>${p.epoch}</td><td>${p.sol.toFixed(9)}</td><td>${p.price ?? ""}</td><td>${p.value == null ? "" : p.value.toFixed(2)}</td></tr>`)
+    .join("")}</tbody></table>
+  <p>Rewards read from Solana mainnet (getInflationReward). Prices: Data by Coingecko API (hourly SOL price). Generated by Paydays on ${esc(new Date().toISOString().slice(0, 10))}. Not tax advice.</p>`;
+}
+
+// ---------- LSTs ----------
+
+async function loadLsts(run) {
+  const holdings = S.info.lsts;
+  try {
+    const mints = holdings.map((h) => h.mint);
+    const [backing, market] = await Promise.all([backingOf(RPC_URL, mints, rpcOpts), Promise.all(chunk(mints, 30).map((part) => api(`/api/market?mints=${part.join(",")}&currency=${CUR}&pools=${part.slice(0, 6).join(",")}`)))]);
+    if (run !== S.run) return;
+    const tokens = Object.assign({}, ...market.map((m) => m.tokens));
+    const pools = Object.assign({}, ...market.map((m) => m.pools));
+    const solPx = market[0]?.sol || {};
+    const items = holdings.map((h) => {
+      const b = backing.get(h.mint) || null;
+      const m = tokens[h.mint] || null;
+      const solValue = h.amount * (b?.rate ?? m?.priceSol ?? 0);
+      return { ...h, backing: b, market: m, pools: pools[h.mint] || null, solValue, payday: lstPayday(h.amount, b), gap: marketGap(b, m) };
+    });
+    items.sort((a, b) => b.solValue - a.solValue);
+    S.lst = { items, solPx };
+  } catch (e) {
+    if (run !== S.run) return;
+    S.lst = { items: [], error: e.message, solPx: {} };
+  }
+  render();
+}
+
+/** How a holding compares with the liquidity of the SOL pools, in plain words. */
+function shareOf(holdingUsd, poolUsd, sym) {
+  const r = holdingUsd / poolUsd;
+  if (r >= 1.5) return `Your ${sym} is worth about ${fmtNum(r, r < 10 ? 1 : 0)} times all of that.`;
+  if (r >= 0.01) return `Your ${sym} is ${fmtNum(100 * r, 0)}% of that.`;
+  return `Your ${sym} is less than 1% of that.`;
+}
+
+const chunk = (arr, n) => Array.from({ length: Math.ceil(arr.length / n) }, (_, i) => arr.slice(i * n, i * n + n));
+
+function renderLsts() {
+  const box = $("lsts");
+  if (!S.info?.lsts.length) return (box.innerHTML = "");
+  if (!S.lst) return (box.innerHTML = `<article class="card"><p class="soft">Reading your liquid staking tokens: backing from their stake pool accounts, prices from Coingecko…</p></article>`);
+  if (S.lst.error) return (box.innerHTML = `<article class="card"><p class="neg">Couldn't read the liquid staking tokens: ${esc(S.lst.error)}</p></article>`);
+  const px = S.lst.solPx?.[CUR] ?? S.nowPx?.[CUR];
+  const eta = S.clock.at + (S.clock.slotsInEpoch - S.clock.slotIndex) * S.slotMs;
+  const shown = S.lst.items.slice(0, 8);
+  const rest = S.lst.items.slice(8);
+  const cards = shown.map((it) => lstCard(it, px, eta)).join("");
+  const more = rest.length
+    ? `<article class="card"><details><summary>${rest.length} more liquid staking token${rest.length === 1 ? "" : "s"} (smaller holdings)</summary><div class="scroll"><table><thead><tr><th>Token</th><th class="r">Amount</th><th class="r">Backing (SOL)</th><th class="r">Market (SOL)</th><th class="r">Difference</th></tr></thead><tbody>${rest
+        .map((it) => `<tr><td>${esc(it.market?.symbol || short(it.mint))}</td><td class="r">${esc(fmtNum(it.amount, 4))}</td><td class="r">${esc(fmtNum(it.backing?.rate, 6))}</td><td class="r">${esc(fmtNum(it.market?.priceSol, 6))}</td><td class="r">${esc(fmtPct(it.gap))}</td></tr>`)
+        .join("")}</tbody></table></div></details></article>`
+    : "";
+  box.innerHTML = cards + more;
+}
+
+function lstCard(it, px, eta) {
+  const b = it.backing;
+  const m = it.market;
+  const sym = m?.symbol || short(it.mint);
+  const valueSol = it.amount * (m?.priceSol ?? b?.rate ?? 0);
+  const logo = m?.image ? `<img src="${esc(m.image)}" alt="" referrerpolicy="no-referrer">` : `<img alt="">`;
+  const gapTxt = it.gap == null ? "–" : Math.abs(it.gap) < 0.00005 ? "same as backing" : `${fmtPct(it.gap)} ${it.gap < 0 ? "below" : "above"} backing`;
+  const routes = lstExits(it.amount, b, m);
+  const solPools = it.pools || [];
+  const poolUsd = solPools.reduce((s, p) => s + (p.reserveUsd || 0), 0);
+  const holdingUsd = valueSol * (S.lst.solPx?.usd ?? 0);
+  const routeHtml = routes
+    .map((r) => {
+      if (r.id === "market")
+        return `<div class="route"><div><div class="t">Sell on the market now</div><div class="when">${m?.priceSource === "coin" ? "At the price Coingecko shows across markets" : "At the price in its onchain pools (Coingecko onchain data)"}, before any price impact</div></div><div class="get">${esc(fmtSol(r.sol))}<small>${px ? esc(fmtCur(r.sol * px)) : ""}</small></div><div class="note">${
+          solPools.length
+            ? `SOL pools for ${esc(sym)}: ${esc(fmtUsd(poolUsd))} of liquidity in the ${solPools.length} largest; the biggest is ${esc(solPools[0].name)} on ${esc(solPools[0].dex)} (${esc(fmtUsd(solPools[0].reserveUsd))}). ${poolUsd ? esc(shareOf(holdingUsd, poolUsd, sym)) : ""}`
+            : m?.reserveUsd != null
+              ? `Liquidity across its pools: ${esc(fmtUsd(m.reserveUsd))} (Coingecko).`
+              : ""
+        }</div></div>`;
+      if (r.id === "pool-sol") {
+        const note = r.restricted
+          ? `<span class="flag">Needs the pool's approval</span> This pool only lets SOL out directly with its own sign-off, so this route may not be open to you.`
+          : r.enoughReserve === false
+            ? `<span class="flag">Reserve too small</span> The pool's reserve holds ${esc(fmtSol(r.reserveSol))} right now, less than your ${esc(sym)} is backed by.`
+            : `The pool's reserve holds ${esc(fmtSol(r.reserveSol))} that can go out right away.`;
+        return `<div class="route"><div><div class="t">Withdraw SOL from the stake pool now</div><div class="when">Full backing, less the pool's ${esc(fmtPct(r.fee, 2).replace("+", ""))} fee (read from the pool account)</div></div><div class="get">${esc(fmtSol(r.sol))}<small>${px ? esc(fmtCur(r.sol * px)) : ""}</small></div><div class="note">${note}</div></div>`;
+      }
+      return `<div class="route"><div><div class="t">Withdraw as a stake account, then unstake</div><div class="when">Full backing, less the pool's ${esc(fmtPct(r.fee, 2).replace("+", ""))} fee; free to withdraw after the next payday, in about ${esc(fmtDur(eta - Date.now()))}</div></div><div class="get">${esc(fmtSol(r.sol))}<small>${px ? esc(fmtCur(r.sol * px)) : ""}</small></div></div>`;
+    })
+    .join("");
+  const backingFact = b
+    ? `<div class="fact"><div class="k">Backed by</div><div class="v">${esc(fmtNum(b.rate, 6))} SOL</div><div class="s">per ${esc(sym)}, on chain now</div></div>`
+    : `<div class="fact"><div class="k">Backed by</div><div class="v">–</div><div class="s">${it.kind === "multi" ? "a pool of many LSTs: not one number" : "not read"}</div></div>`;
+  const paydayLine =
+    it.payday != null
+      ? `<p>Latest payday: <b>+${esc(fmtSol(it.payday, 6))}</b>${px ? ` (${esc(fmtCur(it.payday * px))})` : ""}. An LST is paid by its backing growing: ${esc(fmtNum(b.prevRate, 6))} → ${esc(fmtNum(b.rate, 6))} SOL per token at the last epoch boundary.</p>`
+      : it.kind === "marinade"
+        ? `<p class="hint">mSOL is paid the same way, by its backing growing each epoch. Marinade's own ways out (instant with a fee, or delayed) aren't read by Paydays yet.</p>`
+        : "";
+  const src = b?.pool ? `Backing: <a href="${explorer(b.pool)}" target="_blank" rel="noopener">${b.kind === "marinade" ? "Marinade state account" : "stake pool account"} ${esc(short(b.pool))}</a>${b.epoch != null ? `, updated in epoch ${b.epoch}` : ""}. ` : "";
+  return `<article class="card lst">
+    <div class="lst-h">${logo}<div><div class="name">${esc(fmtNum(it.amount, 4))} ${esc(sym)}</div><div class="sub">${esc(m?.name || "Liquid staking token")} · worth ${esc(fmtSol(valueSol))}${px ? ` = ${esc(fmtCur(valueSol * px))}` : ""}</div></div></div>
+    <div class="facts">
+      ${backingFact}
+      <div class="fact"><div class="k">Market pays</div><div class="v">${esc(fmtNum(m?.priceSol, 6))} SOL</div><div class="s">${m?.priceCur != null ? esc(fmtCur(m.priceCur)) : m?.priceSol != null && px ? esc(fmtCur(m.priceSol * px)) : m?.priceUsd != null ? esc(fmtUsd(m.priceUsd)) : ""} · Coingecko</div></div>
+      <div class="fact"><div class="k">Difference</div><div class="v">${esc(it.gap == null ? "–" : fmtPct(it.gap, 2))}</div><div class="s">${esc(gapTxt)}</div></div>
+    </div>
+    ${m?.staleCoin ? `<p class="hint"><span class="flag">Old coin price</span> Coingecko's last aggregated price for ${esc(sym)} (${esc(fmtNum(m.staleCoin.priceSol, 6))} SOL) is from ${esc(fmtDate(m.staleCoin.at))}, so the price from its onchain pools is used here.</p>` : ""}
+    ${it.gap != null && Math.abs(it.gap) > 0.05 ? `<p class="hint"><span class="flag">Large gap</span> A gap this large usually means the token trades little${m?.reserveUsd != null ? ` (${esc(fmtUsd(m.reserveUsd))} of liquidity in its pools)` : ""}; a sale of any size would move the price.</p>` : ""}
+    ${paydayLine}
+    <h3 style="margin:14px 0 2px;font-size:16px">If you needed cash today</h3>
+    <div class="routes">${routeHtml || `<p class="hint">No price for this token right now.</p>`}</div>
+    <p class="src">${src}Price: ${m?.priceSource === "coin" ? `Coingecko /simple/price${m.priceUpdatedAt ? `, updated ${esc(fmtDate(m.priceUpdatedAt))}` : ""}` : "Coingecko onchain token data (/onchain/networks/solana/tokens/multi)"}. Data by Coingecko API.</p>
+  </article>`;
+}
+
+// ---------- how ----------
+
+function renderHow() {
+  const rpcRows = Object.entries(S.rpcCalls)
+    .sort((a, b) => b[1] - a[1])
+    .map(([m, n]) => `<tr><td class="mono">${esc(m)}</td><td class="r">${n}</td><td>${esc(RPC_WHY[m] || "")}</td></tr>`)
+    .join("");
+  const cgRows = [...S.cgCalls.entries()].map(([e, c]) => `<tr><td class="mono">${esc(e)}</td><td class="r">${c.live}</td><td class="r">${c.cached}</td><td>${esc(CG_WHY[e] || "")}</td></tr>`).join("");
+  const reg = registryInfo();
+  $("how").innerHTML = `<p>Everything on this page comes from two places, and this is every call that produced it.</p>
+  <h3>Solana mainnet</h3>
+  <div class="scroll"><table><thead><tr><th>Method</th><th class="r">Calls</th><th>What for</th></tr></thead><tbody>${rpcRows || `<tr><td colspan="3" class="soft">none yet</td></tr>`}</tbody></table></div>
+  <p class="hint">A payday is the reward getInflationReward reports for an epoch; its time is the block it landed in. Calls go through the Paydays server's read-only relay (the public Solana endpoint refuses browsers); finished epochs are kept by the server and in this browser, so nothing is read twice. Epochs currently last about ${esc(((SLOTS_PER_EPOCH * S.slotMs) / 3600e3).toFixed(0))} hours.${reg.size ? ` LSTs are recognised from a list of ${reg.size.toLocaleString()} stake pools read from the chain on ${esc(reg.date)}.` : ""}</p>
+  <h3>Coingecko API, through the Paydays server (which keeps the key)</h3>
+  <div class="scroll"><table><thead><tr><th>Endpoint</th><th class="r">Live</th><th class="r">Cached</th><th>What for</th></tr></thead><tbody>${cgRows || `<tr><td colspan="4" class="soft">none yet</td></tr>`}</tbody></table></div>
+  <p class="hint">Hourly prices come in 88-day windows (the API returns hourly points for windows up to 90 days); a window that has ended never changes, so the server keeps it. Each payday uses the hourly point nearest to the time it landed.</p>
+  <p class="attr"><a href="https://www.coingecko.com/en/api?utm_source=paydays&amp;utm_medium=referral" target="_blank" rel="noopener">Data by Coingecko API</a></p>`;
+}
+
+const RPC_WHY = {
+  getEpochInfo: "Where the current epoch is: when the next payday comes",
+  getAccountInfo: "What the address is (wallet or stake account); mSOL backing",
+  getProgramAccounts: "Stake accounts this address controls (as staker or withdrawer)",
+  getTokenAccountsByOwner: "Token balances, to find liquid staking tokens",
+  getInflationReward: "The reward of each stake account for each epoch: the paydays",
+  getBlockTime: "When the block that paid an epoch's rewards was made",
+  getMultipleAccounts: "Stake pool accounts and their reserves: backing and fees",
+};
+const CG_WHY = {
+  "/coins/{id}/market_chart/range": "Hourly SOL price in your currency, to value each payday",
+  "/simple/price": "SOL and listed LSTs now, in SOL and your currency",
+  "/simple/supported_vs_currencies": "The currencies you can pick",
+  "/onchain/networks/{network}/tokens/multi/{addresses}": "LST names, logos, onchain prices and liquidity (the long tail too)",
+  "/onchain/networks/{network}/tokens/{address}/pools": "SOL-paired pools of an LST: how much could be sold",
+};
+
+// ---------- wallets (Wallet Standard; connect only, nothing to sign) ----------
+
+const wallets = [];
+function registerWallets(...ws) {
+  for (const w of ws) if (!wallets.includes(w) && w.features?.["standard:connect"] && (w.chains || []).some((c) => c.startsWith("solana:"))) wallets.push(w);
+}
+window.addEventListener("wallet-standard:register-wallet", (ev) => {
+  try {
+    ev.detail({ register: registerWallets });
+  } catch {}
+});
+try {
+  window.dispatchEvent(new CustomEvent("wallet-standard:app-ready", { detail: { register: registerWallets } }));
+} catch {}
+
+async function connect() {
+  const box = $("wallets");
+  if (!wallets.length) {
+    const legacy = window.phantom?.solana || window.solflare || window.solana;
+    if (legacy?.connect) {
+      try {
+        const r = await legacy.connect();
+        const pk = (r?.publicKey || legacy.publicKey)?.toString();
+        if (pk) return lookup(pk);
+      } catch (e) {
+        return showError(`The wallet didn't connect: ${e.message || e}`);
+      }
+    }
+    return showError("No Solana wallet found in this browser. Paste your address instead: it is under Receive in your wallet app.");
+  }
+  box.hidden = false;
+  box.innerHTML = wallets.map((w, i) => `<button type="button" data-i="${i}">${w.icon ? `<img src="${esc(w.icon)}" alt="">` : ""}${esc(w.name)}</button>`).join("");
+  box.querySelectorAll("button").forEach(
+    (b) =>
+      (b.onclick = async () => {
+        const w = wallets[Number(b.dataset.i)];
+        try {
+          const res = await w.features["standard:connect"].connect();
+          const acc = (res?.accounts || w.accounts || [])[0];
+          if (acc?.address) lookup(acc.address);
+        } catch (e) {
+          showError(`The wallet didn't connect: ${e.message || e}`);
+        }
+      }),
+  );
+}
+
+// ---------- wiring ----------
+
+function init() {
+  const hash = new URLSearchParams(location.hash.slice(1));
+  CUR = (hash.get("c") || safeStorage.get("pd1:cur") || guessCurrency()).toLowerCase();
+  loadCurrencies();
+  $("currency").onchange = async (e) => {
+    CUR = e.target.value;
+    safeStorage.set("pd1:cur", CUR);
+    setHash();
+    if (!S.info) return;
+    S.nowPx = null;
+    await loadNowPrice();
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (S.info.stakeAccounts.length) await loadChunks(historyStart(nowSec), nowSec);
+    if (S.info.lsts.length) loadLsts(S.run);
+    render();
+  };
+  $("lookup").onsubmit = (e) => {
+    e.preventDefault();
+    lookup($("addr").value);
+  };
+  $("sample").onclick = () => lookup(SAMPLE_STAKE);
+  $("sampleLst").onclick = () => lookup(SAMPLE_LST);
+  $("connect").onclick = connect;
+  $("again").onclick = () => {
+    S.abort?.abort();
+    S.run++;
+    S.address = null;
+    S.info = null;
+    $("results").hidden = true;
+    $("hero").hidden = false;
+    $("explain").hidden = false;
+    $("addr").value = "";
+    setHash();
+    $("addr").focus();
+  };
+  document.querySelectorAll(".seg button").forEach(
+    (b) =>
+      (b.onclick = () => {
+        S.unit = b.dataset.unit;
+        document.querySelectorAll(".seg button").forEach((x) => x.setAttribute("aria-selected", String(x === b)));
+        render();
+      }),
+  );
+  setInterval(() => S.info && renderSummary(S.info.stakeAccounts.length ? currentPaydays() : []), 30e3);
+  loadSample();
+  const ready = fetch("/api/health")
+    .then((r) => r.json())
+    .then((h) => (SERVER = h))
+    .catch(() => {});
+  if (hash.get("a")) ready.then(() => lookup(hash.get("a")));
+  // a shared link opened in a tab that already shows Paydays
+  window.addEventListener("hashchange", () => {
+    const h = new URLSearchParams(location.hash.slice(1));
+    const a = h.get("a");
+    const c = (h.get("c") || "").toLowerCase();
+    if (c && c !== CUR && [...$("currency").options].some((o) => o.value === c)) {
+      CUR = c;
+      $("currency").value = c;
+    }
+    if (a && a !== S.address) ready.then(() => lookup(a));
+  });
+}
+
+init();

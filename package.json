@@ -1,0 +1,22 @@
+{
+  "name": "paydays",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Paydays: every staking payday of a Solana address, valued in your own currency at the price that hour. Data by Coingecko API.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "dev": "node local/dev.mjs",
+    "test": "node --test",
+    "sample": "node local/build-sample.mjs",
+    "registry": "node local/build-registry.mjs",
+    "db:init": "wrangler d1 execute paydays --remote --file schema.sql",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.166.0"
+  }
+}

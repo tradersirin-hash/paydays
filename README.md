@@ -1,0 +1,121 @@
+# Paydays
+
+**Staked SOL gets paid about once a day. Paydays shows every one of those paydays in your own money, at the price the hour it landed.**
+One public stake account was paid 208 times in 2026 (to 11 Dec): 77.47 SOL, worth $7,132 on the days it arrived.
+
+**Live:** https://paydays.tradersirin.workers.dev · paste a Solana address, connect a wallet (read-only), or tap a sample.
+
+![Paydays: a year of paydays for a sample stake account](docs/screenshots/02-paydays.png)
+
+Data by [Coingecko API](https://www.coingecko.com/en/api). Staking data read from Solana mainnet.
+
+## For judges
+
+| | |
+|---|---|
+| **What it is** | A payslip for staked SOL. Solana pays stakers at the end of every epoch; Paydays lists each payday with the SOL received, the SOL price that hour (Coingecko) and what it was worth, in any of 45 currencies. |
+| **Try it in 30 seconds** | Open the live link and tap **Try a sample stake account**: a year of real paydays for a public stake account owned by a stake pool program. Then **a sample liquid staking token holder** for the "cash today" panel. |
+| **Could someone new to crypto use it without help?** | Yes: one box, one button. No sign-up, nothing to sign, no jargon left unexplained ("payday" = epoch reward). Your currency is picked from your browser's language. Every number says where it came from. |
+| **Coingecko API** | Hourly SOL price history in your currency to value each payday; current prices of SOL and LSTs; onchain token data and SOL pools for the long tail of liquid staking tokens. [Details](#how-the-coingecko-api-is-used) |
+| **Solana** | Reads mainnet directly: stake accounts an address controls, each epoch's reward (`getInflationReward`), the block it landed in, and stake pool accounts for what backs each LST. [Details](#how-solana-is-used) |
+| **Real data only** | No mock numbers anywhere. The samples are real mainnet accounts owned by programs, not people. |
+| **Code** | Plain JavaScript, no framework, no build step. A Cloudflare Worker (API + static page) and D1. 27 tests: `npm test`. |
+
+## What you see
+
+1. **Your paydays.** Totals for the last 7 days, this month and this year; a calendar with one bar per payday; tap a bar for its payslip: SOL received, the Coingecko hourly price, value then and now, the epoch and slot it was paid in.
+2. **Where did the money come from?** The change in your stake's value split into what staking paid you and what SOL's price did, plus stake you added or took out. The parts add up to your stake today.
+3. **If you needed cash today.** Facts, not advice, and no route is ranked:
+   - native stake: unstake, free to withdraw after the next payday (with the countdown);
+   - liquid staking tokens: what backs one token on chain, what the market pays (Coingecko), the gap, and each way out with what it gives you now: sell on the market (with the size of its SOL pools), withdraw SOL from the stake pool (its fee, whether its reserve is big enough, whether the pool allows it), or withdraw a stake account and unstake.
+4. **Year-end statement.** Every payday of the year by month, a CSV (`paid_at_utc, epoch, sol_received, sol_price_EUR, price_time_utc, value_EUR, stake_accounts`) and a printable page. Not tax advice: it lists what landed and what it was worth at the time.
+5. **How Paydays knows this.** Every Solana RPC method and Coingecko endpoint behind the page, with how many calls were made and how many were served from storage.
+
+| | |
+|---|---|
+| ![Where did the money come from](docs/screenshots/03-where.png) | ![If you needed cash today](docs/screenshots/04-cash-today.png) |
+| ![Year-end statement](docs/screenshots/05-statement.png) | ![Home](docs/screenshots/01-home.png) |
+
+## How the Coingecko API is used
+
+All calls go through the Paydays Worker, which keeps the key; the browser never sees it.
+
+| Endpoint | What for |
+|---|---|
+| `/coins/{id}/market_chart/range` | Hourly SOL price in your currency, in 88-day windows (the API returns hourly points for windows up to 90 days). Each payday is valued at the hourly point nearest the block it landed in. Finished windows are kept in D1 and never fetched again. |
+| `/simple/price` | SOL and listed LSTs now, in SOL and in your currency, with when each price was last updated. |
+| `/simple/supported_vs_currencies` | The currencies you can pick (the fiat ones). |
+| `/onchain/networks/{network}/tokens/multi/{addresses}` | Names, logos, onchain prices and liquidity for up to 30 liquid staking tokens at once, including the long tail that has no coin page. |
+| `/onchain/networks/{network}/tokens/{address}/pools` | The SOL-paired pools of an LST: how much could be sold, and where. |
+
+When an LST's aggregated coin price has stopped updating (some LSTs stop trading on the markets it is built from), Paydays says so and uses the token's onchain pool price instead.
+
+## How Solana is used
+
+Read-only JSON-RPC against mainnet, no SDK. The page sends its reads to the Worker's relay (`POST /api/rpc`), which allows only these methods with their parameters checked, because the public endpoint refuses browsers and cloud servers.
+
+| Method | What for |
+|---|---|
+| `getEpochInfo` | Where the current epoch is: when the next payday comes. |
+| `getAccountInfo` | Whether the address is a wallet or a stake account; Marinade's state for mSOL's backing. |
+| `getProgramAccounts` (Stake program, by staker or withdrawer) | The stake accounts an address controls. |
+| `getTokenAccountsByOwner` | Token balances, to find liquid staking tokens (1,769 stake pools recognised, read from the chain). |
+| `getInflationReward` | Each stake account's reward for each epoch: the paydays. Read newest first; finished epochs are kept in D1 and in the browser, so nothing is read twice. |
+| `getBlockTime` | When the block that paid an epoch's rewards was made. |
+| `getMultipleAccounts` | SPL stake pool accounts: backing per token, fees, reserve, last update epoch. |
+
+Epochs are 432,000 slots. Slots took about 400 ms until mid-2026 and about 214 ms since November 2026, so paydays went from about every two days to about once a day; Paydays measures the current pace from recent epochs.
+
+## Run it yourself
+
+Needs Node.js 22.13 or newer. No packages to install for a local run.
+
+```sh
+git clone https://github.com/tradersirin-hash/paydays
+cd paydays
+cp .env.example .env    # optional: add a Coingecko API key
+npm run dev             # http://localhost:8787
+npm test
+```
+
+Locally, Node serves the page and the API, SQLite stands in for D1, and Solana is read from the public endpoint (about one reward read every 2–3 seconds; the sample loads at once from a saved snapshot). Without a Coingecko key the keyless public API is used.
+
+Deploy to Cloudflare (Workers free plan):
+
+```sh
+npm install                                             # wrangler
+npx --no-install wrangler d1 create paydays             # put its id in wrangler.toml
+npm run db:init
+npx --no-install wrangler secret put COINGECKO_API_KEY   # COINGECKO_PLAN in wrangler.toml: pro or demo
+npx --no-install wrangler secret put SOLANA_RPC_URL      # a keyed mainnet endpoint with reward history
+npm run deploy
+```
+
+| Path | What |
+|---|---|
+| `public/` | The page: `index.html`, `app.js`, `styles.css`; `lib/` holds the Solana reads, payday maths, LST backing and the stake pool list; `data/sample.json` is the sample account's saved paydays. |
+| `src/worker.js` | API: prices, currencies, LST market data, health; the cron keeps the newest price window fresh. |
+| `src/rpc.js` | The read-only Solana relay. |
+| `src/coingecko.js`, `src/market.js` | Coingecko client and LST market data. |
+| `local/` | Local runner, D1 stand-in, and the scripts that rebuild the stake pool list and the sample. |
+| `test/` | `node --test`: payday maths, statement CSV, stake pool decoding (a real Jito pool account), the reward reader, relay rules and storage, price windows, stale prices. |
+
+## Privacy
+
+Paydays never asks you to sign anything; connecting a wallet only reads its address. No sign-up, no cookies. The address goes into the link after `#` (which browsers don't send to servers) and into the Solana reads above, which pass through the relay to the Solana endpoint. Paydays keeps no record of who looked up what: the server stores only public chain data it has read (finished-epoch rewards of stake accounts, block times) and hourly prices.
+
+## Known limitations
+
+- Paydays counts the inflation rewards that `getInflationReward` reports. MEV tips that some validators pass on to their stakers arrive separately and are not counted.
+- It finds the stake accounts an address controls now. Stake accounts that were closed or handed to another address are not found, so their paydays are missing.
+- A payday's time is the block its reward landed in; its price is Coingecko's hourly point nearest that time (within 3 hours).
+- For liquid staking tokens Paydays shows the latest payday and the ways out today, not a history of past paydays. Marinade's own ways out (instant with a fee, or delayed) and INF's backing (a pool of many LSTs) are not read yet.
+- Months and years are in UTC.
+
+## Prior code
+
+The Coingecko client (`src/coingecko.js`) is adapted from our earlier entry. All product code was written from 11 Dec 2026.
+
+## License
+
+MIT
