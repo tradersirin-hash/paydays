@@ -82,11 +82,16 @@ export function valuePaydays(paydays, points) {
 
 const utc = (sec) => new Date(sec * 1000);
 
-/** Totals for the last 7 days, this calendar month and this calendar year (UTC), and everything loaded. */
+/** The year the page sums up (UTC): this one, or from January to March the one that just ended, for its statement. */
+export function reportYear(nowSec) {
+  const d = utc(nowSec);
+  return d.getUTCMonth() < 3 ? d.getUTCFullYear() - 1 : d.getUTCFullYear();
+}
+
+/** Totals for the last 7 days, this calendar month and the reported year (UTC), and everything loaded. */
 export function totals(paydays, nowSec) {
   const now = utc(nowSec);
   const monthStart = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) / 1000;
-  const yearStart = Date.UTC(now.getUTCFullYear(), 0, 1) / 1000;
   const sum = (list) => ({
     count: list.length,
     sol: list.reduce((s, p) => s + p.sol, 0),
@@ -97,10 +102,22 @@ export function totals(paydays, nowSec) {
   return {
     week: sum(timed.filter((p) => p.time >= nowSec - 7 * DAY)),
     month: sum(timed.filter((p) => p.time >= monthStart)),
-    year: sum(timed.filter((p) => p.time >= yearStart)),
+    year: sum(paydaysInYear(timed, reportYear(nowSec))),
     all: sum(paydays),
-    monthStart,
-    yearStart,
+  };
+}
+
+/** The saved result of the sample (public/data), as the page's state: its paydays, their prices and the SOL price then. */
+export function savedResult(snap, prices) {
+  if (!snap?.info || !prices?.points?.length || !(prices.now > 0)) return null;
+  const rows = snap.rewards[snap.account] || {};
+  return {
+    at: Date.parse(prices.savedAt) / 1000,
+    info: snap.info,
+    clock: snap.clock,
+    epochs: new Map(Object.keys(rows).map(Number).filter((e) => e <= snap.through).map((e) => [e, { results: { [snap.account]: rows[e] }, time: snap.times[e] || null }])),
+    points: prices.points,
+    nowPx: { [prices.currency]: prices.now },
   };
 }
 

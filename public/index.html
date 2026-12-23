@@ -20,6 +20,7 @@
   <meta name="twitter:image" content="https://paydays.tradersirin.workers.dev/og.png">
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="preload" href="/data/sample.json" as="fetch" crossorigin>
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -36,8 +37,7 @@
 
   <main>
     <section class="hero" id="hero">
-      <h1>Your staked SOL gets paid <span id="cadence">about once a day</span>.<br><span class="soft">Do you know what it paid you, in your money?</span></h1>
-      <p class="lede">Paste a Solana address. Paydays shows every payday valued at the price that hour, what you would get if you needed cash today, and a year-end statement.</p>
+      <h1>Your staked SOL gets paid <span id="cadence">about once a day</span>. <span class="soft">Do you know what it paid you, in your money?</span></h1>
       <form id="lookup" class="lookup" autocomplete="off">
         <label for="addr" class="sr">Solana wallet or stake account address</label>
         <input id="addr" name="addr" spellcheck="false" placeholder="Solana wallet or stake account address" inputmode="text">
@@ -57,7 +57,7 @@
     <section id="results" hidden aria-live="polite">
       <div class="who">
         <div>
-          <div class="label" id="whoLabel">Address</div>
+          <div class="who-l" id="whoLabel"><span class="label">Address</span></div>
           <div class="addr mono" id="whoAddr"></div>
         </div>
         <button type="button" class="link" id="again">Look up another address</button>

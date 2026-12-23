@@ -3,7 +3,7 @@
 **Staked SOL gets paid about once a day. Paydays shows every one of those paydays in your own money, at the price the hour it landed.**
 One public stake account was paid 208 times in 2026 (to 11 Dec): 77.47 SOL, worth $7,132 on the days it arrived.
 
-**Live:** https://paydays.tradersirin.workers.dev · paste a Solana address, connect a wallet (read-only), or tap a sample.
+**Live:** https://paydays.tradersirin.workers.dev · it opens on a sample's result; paste a Solana address or connect a wallet (read-only) to see yours.
 
 ![Paydays: a year of paydays for a sample stake account](docs/screenshots/02-paydays.png)
 
@@ -14,12 +14,12 @@ Data by [Coingecko API](https://www.coingecko.com/en/api). Staking data read fro
 | | |
 |---|---|
 | **What it is** | A payslip for staked SOL. Solana pays stakers at the end of every epoch; Paydays lists each payday with the SOL received, the SOL price that hour (Coingecko) and what it was worth, in any of 45 currencies. |
-| **Try it in 30 seconds** | Open the live link and tap **Try a sample stake account**: a year of real paydays for a public stake account owned by a stake pool program. Then **a sample liquid staking token holder** for the "cash today" panel. |
+| **Try it in 30 seconds** | Open the live link: a year of real paydays is already there, for a public stake account owned by a stake pool program. Tap a bar for its payslip. Then tap **a sample liquid staking token holder** for the "cash today" panel. |
 | **Could someone new to crypto use it without help?** | Yes: one box, one button. No sign-up, nothing to sign, no jargon left unexplained ("payday" = epoch reward). Your currency is picked from your browser's language. Every number says where it came from. |
 | **Coingecko API** | Hourly SOL price history in your currency to value each payday; current prices of SOL and LSTs; onchain token data and SOL pools for the long tail of liquid staking tokens. [Details](#how-the-coingecko-api-is-used) |
 | **Solana** | Reads mainnet directly: stake accounts an address controls, each epoch's reward (`getInflationReward`), the block it landed in, and stake pool accounts for what backs each LST. [Details](#how-solana-is-used) |
-| **Real data only** | No mock numbers anywhere. The samples are real mainnet accounts owned by programs, not people. |
-| **Code** | Plain JavaScript, no framework, no build step. A Cloudflare Worker (API + static page) and D1. 27 tests: `npm test`. |
+| **Real data only** | No mock numbers anywhere. The samples are real mainnet accounts owned by programs, not people. The stake sample opens on a saved result with its date on it, and a live reading replaces it. |
+| **Code** | Plain JavaScript, no framework, no build step. A Cloudflare Worker (API + static page) and D1. 38 tests: `npm test`. |
 
 ## What you see
 
@@ -93,7 +93,7 @@ npm run deploy
 
 | Path | What |
 |---|---|
-| `public/` | The page: `index.html`, `app.js`, `styles.css`; `lib/` holds the Solana reads, payday maths, LST backing and the stake pool list; `data/sample.json` is the sample account's saved paydays. |
+| `public/` | The page: `index.html`, `app.js`, `styles.css`; `lib/` holds the Solana reads, payday maths, LST backing and the stake pool list; `data/` is the sample account's saved result: its paydays, and the Coingecko price each one is valued at in every currency. |
 | `src/worker.js` | API: prices, currencies, LST market data, health; the cron keeps the newest price window fresh. |
 | `src/rpc.js` | The read-only Solana relay. |
 | `src/coingecko.js`, `src/market.js` | Coingecko client and LST market data. |
@@ -111,6 +111,7 @@ Paydays never asks you to sign anything; connecting a wallet only reads its addr
 - A payday's time is the block its reward landed in; its price is Coingecko's hourly point nearest that time (within 3 hours).
 - For liquid staking tokens Paydays shows the latest payday and the ways out today, not a history of past paydays. Marinade's own ways out (instant with a fee, or delayed) and INF's backing (a pool of many LSTs) are not read yet.
 - Months and years are in UTC.
+- From January to March the page sums up the year that just ended, for its statement; the 7-day and monthly totals are current.
 - The live site reads Solana through a keyed endpoint with a monthly allowance. The relay keeps rewards and block times it has read, so they are never read twice, and uses at most 25,000 credits a day (`RPC_DAILY_CREDITS`) and 1,500 per visitor per ten minutes. Past either limit the page says so and offers the saved sample.
 
 ## Prior code

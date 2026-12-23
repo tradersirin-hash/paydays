@@ -11,7 +11,7 @@
   "scripts": {
     "dev": "node local/dev.mjs",
     "test": "node --test",
-    "sample": "node local/build-sample.mjs",
+    "sample": "node --env-file-if-exists=.env local/build-sample.mjs",
     "registry": "node local/build-registry.mjs",
     "db:init": "wrangler d1 execute paydays --remote --file schema.sql",
     "deploy": "wrangler deploy"
