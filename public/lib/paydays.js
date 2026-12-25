@@ -96,6 +96,7 @@ export function totals(paydays, nowSec) {
     count: list.length,
     sol: list.reduce((s, p) => s + p.sol, 0),
     value: list.every((p) => p.value != null) ? list.reduce((s, p) => s + p.value, 0) : null,
+    partial: list.reduce((s, p) => s + (p.value ?? 0), 0), // of the priced ones only
     priced: list.filter((p) => p.value != null).length,
   });
   const timed = paydays.filter((p) => p.time != null);

@@ -27,7 +27,7 @@ for (const k of Object.keys(env)) if (env[k] === "") delete env[k];
 env.DB = openD1(arg("--db", join(ROOT, "local", "paydays.sqlite")));
 env.__cache = new MemoryCache();
 
-console.log(`Coingecko: ${env.COINGECKO_API_KEY ? `key set (plan ${env.COINGECKO_PLAN || "pro"})` : "no key (keyless public API, slow)"}`);
+console.log(`Coingecko: ${env.COINGECKO_API_KEY ? `key set (plan ${env.COINGECKO_PLAN || "pro"})` : env.COINGECKO_DEMO_KEY ? "Demo key only" : "no key (keyless public API, slow)"}${env.COINGECKO_API_KEY && env.COINGECKO_DEMO_KEY ? ", Demo key ready if it is refused" : ""}`);
 console.log(`Solana: ${env.SOLANA_RPC_URL && !env.SOLANA_RPC_URL.includes("api.mainnet-beta.solana.com") ? "SOLANA_RPC_URL set" : "public endpoint (about one reward read every 2-3 seconds)"}`);
 
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".json": "application/json", ".ico": "image/x-icon", ".txt": "text/plain; charset=utf-8", ".webmanifest": "application/manifest+json" };

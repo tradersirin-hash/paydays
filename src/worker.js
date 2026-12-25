@@ -6,7 +6,7 @@
 // forwarded to SOLANA_RPC_URL, with finished epochs' rewards and block times kept in D1. The Worker keeps no
 // record of which address anyone looked up: D1 holds public chain data keyed by stake account, nothing else.
 
-import { Coingecko, CoingeckoError, WorkersCache } from "./coingecko.js";
+import { BudgetError, Coingecko, CoingeckoError, DEMO_MONTH_CREDITS, Ledger, WorkersCache } from "./coingecko.js";
 import { FIAT, fiatName } from "./fiat.js";
 import { marketOf, solPoolsOf } from "./market.js";
 import { PUBLIC_RPC, RelayError, redact, relay } from "./rpc.js";
@@ -15,6 +15,9 @@ export const VERSION = "1.0.0";
 export const PRICE_CHUNK_SEC = 88 * 86400; // the API returns hourly points for windows up to 90 days
 const COINS = new Set(["solana"]);
 const WARM_CURRENCIES = ["usd", "eur", "try"];
+// How old the open chunk may get before it is fetched again: on a visit, and by the cron. The free plan's credits
+// are few (see DEMO_MONTH_CREDITS), and its points are hourly, so there a visit refreshes it hourly at most.
+const MAX_AGE_MS = { paid: { visit: 10 * 60e3, cron: 10 * 60e3 }, free: { visit: 60 * 60e3, cron: 6 * 3600e3 } };
 
 export class HttpError extends Error {
   constructor(status, code, message) {
@@ -48,7 +51,15 @@ export function context(env) {
     rpcUrl: env.SOLANA_RPC_URL || PUBLIC_RPC,
     // "custom" = a keyed endpoint with its own (higher) limits; the public one paces reward reads
     rpcCustom: !!env.SOLANA_RPC_URL && env.SOLANA_RPC_URL.replace(/\/+$/, "") !== PUBLIC_RPC,
-    cg: new Coingecko({ key: env.COINGECKO_API_KEY, plan: env.COINGECKO_PLAN || "pro", cache, fetchImpl }),
+    cg: new Coingecko({
+      key: env.COINGECKO_API_KEY,
+      plan: env.COINGECKO_PLAN || "pro",
+      demoKey: env.COINGECKO_DEMO_KEY,
+      cache,
+      ledger: new Ledger(env.DB),
+      now: env.__now ? env.__now() : Date.now(),
+      fetchImpl,
+    }),
   };
 }
 
@@ -120,32 +131,47 @@ async function rpcCall(ctx, request) {
 /**
  * Hourly prices of a coin in one currency for one 88-day chunk (chunk k covers [k, k+1) x 88 days since 1970).
  * One Coingecko call per chunk, kept in D1; a chunk that has ended is never fetched again.
+ * Without a paid plan Coingecko's history reaches back 365 days, so an old chunk that isn't in D1 yet can miss its
+ * start (or all of it): `missingBefore` (unix seconds) then says from when on there are prices.
  */
-export async function priceChunk(ctx, coin, cur, k) {
+export async function priceChunk(ctx, coin, cur, k, reader = "visit") {
   if (!COINS.has(coin)) throw new HttpError(400, "bad-coin");
   const nowSec = Math.floor(ctx.now / 1000);
   const start = k * PRICE_CHUNK_SEC;
   const end = start + PRICE_CHUNK_SEC;
   if (start > nowSec || start < Date.UTC(2020, 0, 1) / 1000) throw new HttpError(400, "bad-chunk");
-  const call = (live) => [{ endpoint: "/coins/{id}/market_chart/range", live: live ? 1 : 0, cached: live ? 0 : 1 }];
-  if (ctx.db) {
-    const row = await ctx.db.prepare("SELECT points, closed, fetched_at FROM prices WHERE coin = ? AND currency = ? AND chunk = ?").bind(coin, cur, k).first();
-    if (row && (row.closed || row.fetched_at > ctx.now - 10 * 60e3)) {
-      return { coin, currency: cur, chunk: k, from: start, to: end, closed: !!row.closed, fetchedAt: row.fetched_at, points: JSON.parse(row.points), calls: call(false) };
-    }
-  }
   const from = start - 3600;
   const to = Math.min(end + 3600, nowSec);
-  const raw = await ctx.cg.marketChartRange(coin, cur, from, to, { ttl: 0 });
+  const ended = end + 3600 < nowSec - 3 * 3600;
+  const cutShort = async () => from < ctx.cg.freeHistoryFrom && (await ctx.cg.plan()) !== "pro";
+  const answer = (points, closed, fetchedAt, calls) => {
+    const first = points[0]?.[0] ?? end;
+    return { coin, currency: cur, chunk: k, from: start, to: end, closed, ...(!closed && ended && first > start + 3600 ? { missingBefore: first } : {}), fetchedAt, points, calls };
+  };
+  let stored = null;
+  if (ctx.db) {
+    const row = await ctx.db.prepare("SELECT points, closed, fetched_at FROM prices WHERE coin = ? AND currency = ? AND chunk = ?").bind(coin, cur, k).first();
+    if (row) stored = () => answer(JSON.parse(row.points), !!row.closed, row.fetched_at, [{ endpoint: "/coins/{id}/market_chart/range", live: 0, cached: 1 }]);
+    const maxAge = MAX_AGE_MS[(await ctx.cg.plan()) === "pro" ? "paid" : "free"][reader];
+    // a chunk the free plan cut short can only come back shorter: what was kept stays
+    if (row && (row.closed || row.fetched_at > ctx.now - maxAge || (ended && (await cutShort())))) return stored();
+  }
+  let raw;
+  try {
+    raw = await ctx.cg.marketChartRange(coin, cur, from, to, { ttl: 0 });
+  } catch (e) {
+    if (e instanceof BudgetError && stored) return stored();
+    throw e;
+  }
   const points = raw.filter((p) => Number.isFinite(p[1])).map(([ms, p]) => [Math.round(ms / 1000), Number(p.toPrecision(8))]);
-  const closed = end + 3600 < nowSec - 3 * 3600 && points.length > 0;
+  const closed = ended && points.length > 0 && !(await cutShort());
   if (ctx.db && points.length) {
     await ctx.db
       .prepare("INSERT OR REPLACE INTO prices (coin, currency, chunk, points, closed, fetched_at) VALUES (?, ?, ?, ?, ?, ?)")
       .bind(coin, cur, k, JSON.stringify(points), closed ? 1 : 0, ctx.now)
       .run();
   }
-  return { coin, currency: cur, chunk: k, from: start, to: end, closed, fetchedAt: ctx.now, points, calls: call(true) };
+  return answer(points, closed, ctx.now, ctx.cg.calls());
 }
 
 /** SOL now, in the user's currency and in USD. */
@@ -190,17 +216,20 @@ export async function market(ctx, mintsParam, cur, poolsParam) {
 async function health(ctx) {
   let stored = null;
   if (ctx.db) stored = await ctx.db.prepare("SELECT (SELECT COUNT(*) FROM prices) AS priceChunks, (SELECT COUNT(*) FROM rewards) AS rewards, (SELECT COUNT(*) FROM block_times) AS blockTimes").first();
-  return { ok: true, version: VERSION, coingecko: ctx.cg.mode, solana: ctx.rpcCustom ? "custom" : "public", stored };
+  // which plan answers now, and whether a Demo key is there to take over; never a key
+  const demo = { key: !!ctx.cg.keys.demo, creditsThisMonth: ctx.db ? await ctx.cg.demoCreditsUsed() : null, limit: DEMO_MONTH_CREDITS };
+  return { ok: true, version: VERSION, coingecko: await ctx.cg.plan(), coingeckoDemo: demo, solana: ctx.rpcCustom ? "custom" : "public", stored };
 }
 
 // ---- cron ----
 
-/** Every 30 minutes: keep the newest price chunk of the most used currencies fresh, so first visits are quick. */
+/** Every 30 minutes: keep the newest price chunk of the most used currencies fresh, so first visits are quick. On the
+ * free plan a chunk is only fetched again once it is six hours old: about 370 credits a month instead of 4,500. */
 export async function tick(ctx) {
   const k = Math.floor(ctx.now / 1000 / PRICE_CHUNK_SEC);
   for (const cur of WARM_CURRENCIES) {
     try {
-      await priceChunk(ctx, "solana", cur, k);
+      await priceChunk(ctx, "solana", cur, k, "cron");
     } catch (e) {
       console.error("warm", cur, e?.message || e);
     }

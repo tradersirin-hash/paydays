@@ -19,7 +19,7 @@ Data by [Coingecko API](https://www.coingecko.com/en/api). Staking data read fro
 | **Coingecko API** | Hourly SOL price history in your currency to value each payday; current prices of SOL and LSTs; onchain token data and SOL pools for the long tail of liquid staking tokens. [Details](#how-the-coingecko-api-is-used) |
 | **Solana** | Reads mainnet directly: stake accounts an address controls, each epoch's reward (`getInflationReward`), the block it landed in, and stake pool accounts for what backs each LST. [Details](#how-solana-is-used) |
 | **Real data only** | No mock numbers anywhere. The samples are real mainnet accounts owned by programs, not people. The stake sample opens on a saved result with its date on it, and a live reading replaces it. |
-| **Code** | Plain JavaScript, no framework, no build step. A Cloudflare Worker (API + static page) and D1. 38 tests: `npm test`. |
+| **Code** | Plain JavaScript, no framework, no build step. A Cloudflare Worker (API + static page) and D1. 48 tests: `npm test`. |
 
 ## What you see
 
@@ -48,7 +48,12 @@ All calls go through the Paydays Worker, which keeps the key; the browser never 
 | `/onchain/networks/{network}/tokens/multi/{addresses}` | Names, logos, onchain prices and liquidity for up to 30 liquid staking tokens at once, including the long tail that has no coin page. |
 | `/onchain/networks/{network}/tokens/{address}/pools` | The SOL-paired pools of an LST: how much could be sold, and where. |
 
-When an LST's aggregated coin price has stopped updating (some LSTs stop trading on the markets it is built from), Paydays says so and uses the token's onchain pool price instead.
+When an LST's aggregated coin price has stopped updating (some LSTs stop trading on the markets it is built from), Paydays says so and uses the token's onchain pool price instead; if there is none either, it shows no market price.
+
+If the paid key is refused (it ended, or its plan changed), the Worker makes the same call with a free Demo key (`COINGECKO_DEMO_KEY`) and stays on it, trying the paid one again once an hour. `/api/health` says which plan is in use and how many Demo credits this month took. Two things differ on the Demo plan:
+
+- **Credits.** It has 10,000 a month. Paydays uses at most 5,000, and at most 500 in a day; the cron then refreshes prices every six hours instead of every half hour (about 370 credits a month). A visit costs 1 to 3 credits, a liquid staking token 3 to 5 more. Past the limit, the prices already kept in D1 are still served.
+- **History.** Prices reach back 365 days. Older windows that D1 already has stay complete; for others, the page says how many paydays have no price and leaves them out of the sum.
 
 ## How Solana is used
 
@@ -87,6 +92,7 @@ npm install                                             # wrangler
 npx --no-install wrangler d1 create paydays             # put its id in wrangler.toml
 npm run db:init
 npx --no-install wrangler secret put COINGECKO_API_KEY   # COINGECKO_PLAN in wrangler.toml: pro or demo
+npx --no-install wrangler secret put COINGECKO_DEMO_KEY  # optional: takes over if a paid key is refused
 npx --no-install wrangler secret put SOLANA_RPC_URL      # a keyed mainnet endpoint with reward history
 npm run deploy
 ```
@@ -98,11 +104,11 @@ npm run deploy
 | `src/rpc.js` | The read-only Solana relay. |
 | `src/coingecko.js`, `src/market.js` | Coingecko client and LST market data. |
 | `local/` | Local runner, D1 stand-in, and the scripts that rebuild the stake pool list and the sample. |
-| `test/` | `node --test`: payday maths, statement CSV, stake pool decoding (a real Jito pool account), the reward reader, relay rules and storage, price windows, stale prices. |
+| `test/` | `node --test`: payday maths, statement CSV, stake pool decoding (a real Jito pool account), the reward reader, relay rules and storage, price windows, stale and missing prices, the switch to the Demo plan and its credits. |
 
 ## Privacy
 
-Paydays never asks you to sign anything; connecting a wallet only reads its address. No sign-up, no cookies. The address goes into the link after `#` (which browsers don't send to servers) and into the Solana reads above, which pass through the relay to the Solana endpoint. Paydays keeps no record of who looked up what: the server stores only public chain data it has read (finished-epoch rewards of stake accounts, block times) and hourly prices, plus a count of Solana reads per UTC day. To keep the shared Solana endpoint's allowance from being used up by one visitor, the relay also counts each visitor's reads by IP address in memory for ten minutes; that count is never written down. The endpoint's URL, which carries its key, never appears in an answer or a log.
+Paydays never asks you to sign anything; connecting a wallet only reads its address. No sign-up, no cookies. The address goes into the link after `#` (which browsers don't send to servers) and into the Solana reads above, which pass through the relay to the Solana endpoint. Paydays keeps no record of who looked up what: the server stores only public chain data it has read (finished-epoch rewards of stake accounts, block times) and hourly prices, plus a count of Solana reads per UTC day and of Coingecko Demo credits per day and month. To keep the shared Solana endpoint's allowance from being used up by one visitor, the relay also counts each visitor's reads by IP address in memory for ten minutes; that count is never written down. The endpoint's URL, which carries its key, never appears in an answer or a log.
 
 ## Known limitations
 

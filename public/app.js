@@ -369,7 +369,7 @@ async function showSample(run, signal) {
   await serverReady;
   for (let attempt = 0; run === S.run; attempt++) {
     try {
-      const live = await readSample(run, signal);
+      const live = await readSample(run, signal, saved?.points);
       if (run !== S.run) return;
       if (S.selected === Math.max(...S.epochs.keys())) S.selected = null; // the payslip moves on to the newest payday
       Object.assign(S, live, { saved: null });
@@ -388,8 +388,9 @@ async function showSample(run, signal) {
 
 const sampleInfo = (account) => ({ kind: "stake", stakeAccounts: [account], lsts: [], solBalance: null });
 
-/** The sample read live from Solana and priced by Coingecko, or an error if any part of it is missing. */
-async function readSample(run, signal) {
+/** The sample read live from Solana and priced by Coingecko, or an error if any part of it is missing. The prices
+ * saved with it fill in for paydays older than the history Coingecko's plan in use has. */
+async function readSample(run, signal, savedPoints = []) {
   const nowSec = Math.floor(Date.now() / 1000);
   const start = historyStart(nowSec);
   const prices = Promise.all([api(`/api/now?currency=${CUR}`), loadChunks(start, nowSec, false)]);
@@ -403,7 +404,8 @@ async function readSample(run, signal) {
   account.state = stakeState(account, clock.epoch);
   const epochs = new Map();
   await rewardReader().read([SAMPLE_STAKE], epochPlan(clock, [account], start), { signal, ...readPace(clock), onEpoch: (e, results, time) => epochs.set(e, { results, time }) });
-  const [now, points] = await prices;
+  const [now, loaded] = await prices;
+  const points = mergePoints([{ points: loaded }, { points: savedPoints }]);
   if (!(now.sol?.[CUR] > 0) || valuePaydays(buildPaydays(epochs, S.slotMs), points).some((p) => p.time >= start && p.value == null)) throw new Error("some prices are missing");
   return { epochs, points, nowPx: now.sol, info: sampleInfo(account) };
 }
@@ -482,6 +484,25 @@ async function loadChunks(fromSec, toSec, show = true) {
   const points = mergePoints(all.map((k) => S.chunks.get(`${CUR}:${k}`)).filter(Boolean));
   if (show && run === S.run) S.points = points;
   return points;
+}
+
+/** Without a paid plan Coingecko's prices reach back 365 days. When what's shown goes further back, this is the moment
+ * (unix seconds) its prices start; otherwise 0. */
+const pricesFrom = () => Math.max(0, ...[...S.chunks].map(([id, c]) => (id.startsWith(`${CUR}:`) && c.missingBefore) || 0));
+
+/** How many of these paydays are too old for those prices, if that is all that's missing; otherwise 0. */
+function tooOld(list) {
+  const from = pricesFrom();
+  const none = list.filter((p) => p.value == null);
+  return none.length < list.length && none.every((p) => p.time != null && p.time < from) ? none.length : 0;
+}
+
+/** Paydays without a price aren't in a sum: says how many, and why. Empty when every one has its price. */
+function missingNote(list) {
+  const old = tooOld(list);
+  if (old) return `${old} payday${old === 1 ? "" : "s"} before ${fmtDate(pricesFrom(), false, "UTC")} ${old === 1 ? "isn't" : "aren't"} in that figure: Coingecko's free plan, in use now, has prices for the last 365 days only.`;
+  const n = list.filter((p) => p.value == null).length;
+  return n ? `${n} of ${list.length} paydays ${n === 1 ? "has" : "have"} no price from Coingecko right now and ${n === 1 ? "isn't" : "aren't"} in that figure.` : "";
 }
 
 // ---------- paydays ----------
@@ -577,15 +598,18 @@ function renderSummary(paydays) {
       $("headline").innerHTML = loading ? `<span class="soft">Reading your paydays from Solana, newest first…</span>` : `${fmtSol(staked)} staked, but no paydays in this period yet.`;
     } else {
       const y = t.year;
-      const noPrices = y.count ? y.value == null : t.all.value == null;
+      const list = y.count ? paydaysInYear(paydays, year) : paydays;
+      const old = tooOld(list) > 0;
+      const noPrices = (y.count ? y : t.all).value == null && !old;
+      const note = old ? `<span class="soft" style="display:block;font-size:15px;font-weight:400;margin-top:4px">${esc(missingNote(list))}</span>` : "";
       $("headline").innerHTML = noPrices
         ? `Staking paid you <b>${fmtSol(y.count ? y.sol : t.all.sol)}</b> ${y.count ? `in ${year}${loading ? " so far" : ""}` : `over the last ${t.all.count} paydays`}. <span class="soft">${chunksLoading.size ? "Loading hourly prices from Coingecko…" : priceRetry.timer ? `Some hourly prices from Coingecko haven't loaded yet; trying again in a few seconds.` : `Prices from Coingecko didn't load just now, so values in ${esc(CUR.toUpperCase())} are missing; please try again in a minute.`}</span>`
         : y.count > 0
-          ? `Staking paid you <b>${fmtSol(y.sol)}</b> in ${year}${loading ? " so far" : ""}: <b>${fmtCur(y.value)}</b> at the price each payday landed.`
-          : `Staking paid you <b>${fmtSol(t.all.sol)}</b> over the last ${t.all.count} paydays: <b>${fmtCur(t.all.value)}</b> when they landed.`;
+          ? `Staking paid you <b>${fmtSol(y.sol)}</b> in ${year}${loading ? " so far" : ""}: <b>${fmtCur(y.partial)}</b> at the price each payday landed.${note}`
+          : `Staking paid you <b>${fmtSol(t.all.sol)}</b> over the last ${t.all.count} paydays: <b>${fmtCur(t.all.partial)}</b> when they landed.${note}`;
     }
     const tile = (k, x) => `<div class="tile"><div class="k">${k}</div><div class="v">${x.count ? fmtCur(x.value) : "–"}</div><div class="s">${x.count ? `${fmtSol(x.sol)} · ${x.count} payday${x.count === 1 ? "" : "s"}` : "no paydays"}</div></div>`;
-    $("tiles").innerHTML = tile(S.saved ? `7 days to ${fmtDate(nowSec, false)}` : "Last 7 days", t.week) + tile(new Intl.DateTimeFormat(LOCALE, { month: "long", timeZone: "UTC" }).format(new Date(nowSec * 1000)), t.month) + tile(`${year}`, t.year);
+    $("tiles").innerHTML = tile(S.saved ? `7 days to ${fmtDate(nowSec, false)}` : "Last 7 days", t.week) + tile(new Intl.DateTimeFormat(LOCALE, { month: "long", timeZone: "UTC" }).format(new Date(nowSec * 1000)), t.month) + tile(`${year}`, tooOld(paydaysInYear(paydays, year)) ? { ...t.year, value: t.year.partial } : t.year);
   } else {
     const lp = S.lst ? S.lst.items.reduce((s, x) => s + (x.payday ?? 0), 0) : null;
     $("headline").innerHTML = S.lst?.error
@@ -680,7 +704,7 @@ function renderSlip(paydays) {
   el.innerHTML = `<h3>Payslip · ${esc(fmtDate(p.time))}</h3>
   <dl class="kv">
     <dt>Received</dt><dd><b>+${esc(fmtSol(p.sol, 9))}</b></dd>
-    <dt>SOL price that hour</dt><dd>${p.price != null ? `${esc(fmtCur(p.price))} <span class="soft">(Coingecko hourly point at ${esc(fmtUtcHour(p.priceAt))})</span>` : "not loaded"}</dd>
+    <dt>SOL price that hour</dt><dd>${p.price != null ? `${esc(fmtCur(p.price))} <span class="soft">(Coingecko hourly point at ${esc(fmtUtcHour(p.priceAt))})</span>` : p.time < pricesFrom() ? "older than the 365 days of prices Coingecko's free plan has" : "not loaded"}</dd>
     <dt>Worth when it landed</dt><dd><b>${esc(fmtCur(p.value))}</b></dd>
     <dt>Worth ${S.saved ? `on ${esc(priceDay())}` : "today"}</dt><dd>${px ? esc(fmtCur(p.sol * px)) : "–"}</dd>
     <dt>Stake after this payday</dt><dd>${esc(fmtSol(p.balanceAfter))}</dd>
@@ -710,7 +734,7 @@ function renderWhere(paydays) {
   const plus = (v) => `${v >= 0 ? "+" : "−"}${fmtCur(Math.abs(v))}`;
   const priceMove = d.priceStart + d.priceNew;
   const rows = [
-    [reading ? "Your stake at the oldest payday read so far" : `Your stake at the first payday of ${label}`, `${fmtSol(d.startSol)} × ${fmtCur(d.p0)} on ${fmtDate(d.from, false, "UTC")}`, fmtCur(d.start), ""],
+    [reading ? "Your stake at the oldest payday read so far" : d.from > run.at(-1).time ? "Your stake at the first payday with a price" : `Your stake at the first payday of ${label}`, `${fmtSol(d.startSol)} × ${fmtCur(d.p0)} on ${fmtDate(d.from, false, "UTC")}`, fmtCur(d.start), ""],
     [`Staking paid you`, `${fmtSol(d.earnedSol)} over ${d.count} paydays, each at the price the hour it landed`, plus(d.income), sign(d.income)],
     [`SOL's price moved`, `from ${fmtCur(d.p0)} to ${fmtCur(px)} per SOL, on your stake and on what staking added`, plus(priceMove), sign(priceMove)],
   ];
@@ -773,8 +797,9 @@ function renderStatement(paydays) {
   }
   const sol = rows.reduce((s, p) => s + p.sol, 0);
   const value = rows.reduce((s, p) => s + (p.value ?? 0), 0);
+  const note = loading ? "" : missingNote(rows);
   const mName = (k) => new Intl.DateTimeFormat(LOCALE, { month: "long", timeZone: "UTC" }).format(new Date(Date.UTC(year, k, 1)));
-  $("statement").innerHTML = `<p>${rows.length} paydays from 1 January to ${esc(until)} (UTC): <b>${esc(fmtSol(sol))}</b>, worth <b>${esc(fmtCur(value))}</b> when they landed${px ? `, ${esc(fmtCur(sol * px))} at ${S.saved ? `the price on ${esc(priceDay())}` : "today's price"}` : ""}.${loading ? ` <span class="soft">Still reading older paydays: the statement fills in as they arrive.</span>` : ""}</p>
+  $("statement").innerHTML = `<p>${rows.length} paydays from 1 January to ${esc(until)} (UTC): <b>${esc(fmtSol(sol))}</b>, worth <b>${esc(fmtCur(value))}</b> when they landed${px ? `, ${esc(fmtCur(sol * px))} at ${S.saved ? `the price on ${esc(priceDay())}` : "today's price"}` : ""}.${loading ? ` <span class="soft">Still reading older paydays: the statement fills in as they arrive.</span>` : ""}${note ? ` <span class="soft">${esc(note)}</span>` : ""}</p>
   <div class="scroll"><table><thead><tr><th>Month (UTC)</th><th class="r">Paydays</th><th class="r">SOL received</th><th class="r">Worth when received</th></tr></thead><tbody>${[...months.entries()]
     .sort((a, b) => b[0] - a[0])
     .map(([k, m]) => `<tr><td>${esc(mName(k))}</td><td class="r">${m.count}</td><td class="r">${esc(fmtSol(m.sol))}</td><td class="r">${esc(fmtCur(m.value))}</td></tr>`)
@@ -799,7 +824,7 @@ function printSheet(paydays, year) {
   const sol = rows.reduce((s, p) => s + p.sol, 0);
   const value = rows.reduce((s, p) => s + (p.value ?? 0), 0);
   $("printSheet").innerHTML = `<h1>Staking income statement, ${year}</h1>
-  <p>Address ${esc(S.address)} · ${rows.length} paydays · ${esc(fmtSol(sol, 9))} · ${esc(fmtCur(value))} (${esc(CUR.toUpperCase())}, at the SOL price in the hour each payday landed)</p>
+  <p>Address ${esc(S.address)} · ${rows.length} paydays · ${esc(fmtSol(sol, 9))} · ${esc(fmtCur(value))} (${esc(CUR.toUpperCase())}, at the SOL price in the hour each payday landed)${missingNote(rows) ? `. ${esc(missingNote(rows))}` : ""}</p>
   <table><thead><tr><th>Paid at (UTC)</th><th>Epoch</th><th>SOL received</th><th>SOL price (${esc(CUR.toUpperCase())})</th><th>Value (${esc(CUR.toUpperCase())})</th></tr></thead><tbody>${rows
     .map((p) => `<tr><td>${esc(new Date(p.time * 1000).toISOString().slice(0, 16).replace("T", " "))}</td><td>${p.epoch}</td><td>${p.sol.toFixed(9)}</td><td>${p.price ?? ""}</td><td>${p.value == null ? "" : p.value.toFixed(2)}</td></tr>`)
     .join("")}</tbody></table>
@@ -895,9 +920,10 @@ function lstCard(it, px, eta) {
   const sym = m?.symbol || short(it.mint);
   const valueSol = it.amount * (m?.priceSol ?? b?.rate ?? 0);
   const loadingPx = S.lst.priceState === "loading";
+  const noneThere = !it.priced && !S.lst.priceState; // Coingecko answered, and has no current price for this token
   const money = (sol) => (px ? esc(fmtCur(sol * px)) : `<span class="soft">${loadingPx ? "price loading…" : "price unavailable"}</span>`);
   const logo = m?.image ? `<img src="${esc(m.image)}" alt="" referrerpolicy="no-referrer">` : `<img alt="">`;
-  const gapTxt = !it.priced ? (loadingPx ? "loading the market price…" : "needs the market price") : it.gap == null ? "–" : Math.abs(it.gap) < 0.00005 ? "same as backing" : `${fmtPct(it.gap)} ${it.gap < 0 ? "below" : "above"} backing`;
+  const gapTxt = !it.priced ? (loadingPx ? "loading the market price…" : noneThere ? "no market price to compare" : "needs the market price") : it.gap == null ? "–" : Math.abs(it.gap) < 0.00005 ? "same as backing" : `${fmtPct(it.gap)} ${it.gap < 0 ? "below" : "above"} backing`;
   const routes = it.routes;
   const solPools = it.pools || [];
   const poolUsd = solPools.reduce((s, p) => s + (p.reserveUsd || 0), 0);
@@ -925,7 +951,7 @@ function lstCard(it, px, eta) {
     .join("");
   // no market price: the sale route can't be valued, but it is still a way out
   const noPrice = !it.priced
-    ? `<div class="route"><div><div class="t">Sell on the market now</div><div class="when">${loadingPx ? "At the market price, loading from Coingecko…" : `At the market price, which didn't load from Coingecko just now${S.lst.priceState === "retrying" ? "; trying again shortly" : ""}`}</div></div><div class="get">–<small><span class="soft">${loadingPx ? "price loading…" : "price unavailable"}</span></small></div></div>`
+    ? `<div class="route"><div><div class="t">Sell on the market now</div><div class="when">${loadingPx ? "At the market price, loading from Coingecko…" : noneThere ? "Coingecko has no current price for it, so this can't be valued" : `At the market price, which didn't load from Coingecko just now${S.lst.priceState === "retrying" ? "; trying again shortly" : ""}`}</div></div><div class="get">–<small><span class="soft">${loadingPx ? "price loading…" : noneThere ? "no current price" : "price unavailable"}</span></small></div></div>`
     : "";
   const backingFact = b
     ? `<div class="fact"><div class="k">Backed by</div><div class="v">${esc(fmtNum(b.rate, 6))} SOL</div><div class="s">per ${esc(sym)}, on chain now</div></div>`
@@ -941,15 +967,15 @@ function lstCard(it, px, eta) {
     <div class="lst-h">${logo}<div><div class="name">${esc(fmtNum(it.amount, 4))} ${esc(sym)}</div><div class="sub">${esc(m?.name || "Liquid staking token")} · worth ${esc(fmtSol(valueSol))}${b && !it.priced ? " at its backing" : ""} = ${money(valueSol)}</div></div></div>
     <div class="facts">
       ${backingFact}
-      <div class="fact"><div class="k">Market pays</div><div class="v">${it.priced ? `${esc(fmtNum(m.priceSol, 6))} SOL` : "–"}</div><div class="s">${!it.priced ? (loadingPx ? "loading…" : "price unavailable right now") : m?.priceCur != null ? esc(fmtCur(m.priceCur)) : px ? esc(fmtCur(m.priceSol * px)) : m?.priceUsd != null ? esc(fmtUsd(m.priceUsd)) : ""} · Coingecko</div></div>
+      <div class="fact"><div class="k">Market pays</div><div class="v">${it.priced ? `${esc(fmtNum(m.priceSol, 6))} SOL` : "–"}</div><div class="s">${!it.priced ? (loadingPx ? "loading…" : noneThere ? "no current price" : "price unavailable right now") : m?.priceCur != null ? esc(fmtCur(m.priceCur)) : px ? esc(fmtCur(m.priceSol * px)) : m?.priceUsd != null ? esc(fmtUsd(m.priceUsd)) : ""} · Coingecko</div></div>
       <div class="fact"><div class="k">Difference</div><div class="v">${esc(it.gap == null ? "–" : fmtPct(it.gap, 2))}</div><div class="s">${esc(gapTxt)}</div></div>
     </div>
-    ${m?.staleCoin ? `<p class="hint"><span class="flag">Old coin price</span> Coingecko's last aggregated price for ${esc(sym)} (${esc(fmtNum(m.staleCoin.priceSol, 6))} SOL) is from ${esc(fmtDate(m.staleCoin.at))}, so the price from its onchain pools is used here.</p>` : ""}
+    ${m?.staleCoin ? `<p class="hint"><span class="flag">Old coin price</span> Coingecko's last aggregated price for ${esc(sym)} (${esc(fmtNum(m.staleCoin.priceSol, 6))} SOL) is from ${esc(fmtDate(m.staleCoin.at))}, ${it.priced ? "so the price from its onchain pools is used here" : "too old to use, and its onchain pools show none now"}.</p>` : ""}
     ${it.gap != null && Math.abs(it.gap) > 0.05 ? `<p class="hint"><span class="flag">Large gap</span> A gap this large usually means the token trades little${m?.reserveUsd != null ? ` (${esc(fmtUsd(m.reserveUsd))} of liquidity in its pools)` : ""}; a sale of any size would move the price.</p>` : ""}
     ${paydayLine}
     <h3 style="margin:14px 0 2px;font-size:16px">If you needed cash today</h3>
     <div class="routes">${noPrice}${routeHtml}${!noPrice && !routeHtml ? `<p class="hint">No price for this token right now.</p>` : ""}</div>
-    <p class="src">${src}Price: ${!it.priced ? (loadingPx ? "loading from Coingecko" : "unavailable right now (Coingecko didn't answer)") : m?.priceSource === "coin" ? `Coingecko /simple/price${m.priceUpdatedAt ? `, updated ${esc(fmtDate(m.priceUpdatedAt))}` : ""}` : "Coingecko onchain token data (/onchain/networks/solana/tokens/multi)"}. Data by Coingecko API.</p>
+    <p class="src">${src}Price: ${!it.priced ? (loadingPx ? "loading from Coingecko" : noneThere ? "none on Coingecko right now" : "unavailable right now (Coingecko didn't answer)") : m?.priceSource === "coin" ? `Coingecko /simple/price${m.priceUpdatedAt ? `, updated ${esc(fmtDate(m.priceUpdatedAt))}` : ""}` : "Coingecko onchain token data (/onchain/networks/solana/tokens/multi)"}. Data by Coingecko API.</p>
   </article>`;
 }
 

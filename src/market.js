@@ -4,11 +4,13 @@
 
 export const WSOL_MINT = "So11111111111111111111111111111111111111112";
 
-/** A coin price older than this is not used when the token's onchain pools have a price (some LSTs stop trading
- * on the markets Coingecko aggregates, and their coin price then stays where it was). */
+/** A coin price older than this is not used: some LSTs stop trading on the markets Coingecko aggregates, and their
+ * coin price then stays where it was. The price from the token's onchain pools stands in, if they have one. */
 export const STALE_SEC = 6 * 3600;
 
-const num = (v) => {
+/** A number, or null for anything that isn't one: Coingecko sends null for a price it doesn't have, which isn't 0. */
+export const num = (v) => {
+  if (v == null || (typeof v === "string" && !v.trim())) return null;
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
@@ -49,7 +51,7 @@ export async function marketOf(cg, mints, currency, nowSec = Math.floor(Date.now
       const p = m.coinId && px?.[m.coinId];
       if (!p || !num(p.sol)) continue;
       const at = p.last_updated_at || null;
-      if (at && nowSec - at > STALE_SEC && m.priceSol != null) {
+      if (at && nowSec - at > STALE_SEC) {
         m.staleCoin = { priceSol: num(p.sol), at };
         continue;
       }

@@ -30,6 +30,14 @@ CREATE TABLE IF NOT EXISTS rpc_daily (
   credits INTEGER NOT NULL
 );
 
+-- When Coingecko last refused the paid key (name 'pro-refused', unix ms; 0 = it is accepted), and how many credits of
+-- the free Demo plan were used on a UTC day ('demo YYYY-MM-DD') and in a UTC month ('demo YYYY-MM').
+-- The Worker also creates this table itself when it first needs it.
+CREATE TABLE IF NOT EXISTS coingecko_ledger (
+  name TEXT PRIMARY KEY,
+  value INTEGER NOT NULL
+);
+
 -- When a block was made (unix seconds): the time a payday landed.
 CREATE TABLE IF NOT EXISTS block_times (
   slot INTEGER PRIMARY KEY,

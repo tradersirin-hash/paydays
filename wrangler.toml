@@ -22,6 +22,9 @@ COINGECKO_PLAN = "pro"
 
 # Secrets (set with `wrangler secret put NAME`, never committed):
 #   COINGECKO_API_KEY   Coingecko API key. Analyst or paid: COINGECKO_PLAN = "pro". Free Demo key: COINGECKO_PLAN = "demo".
+#   COINGECKO_DEMO_KEY  Optional, a free Demo key next to a paid one: when the paid key is refused (it ended), calls go on
+#                       with this one by themselves, within half of its 10,000 monthly credits. /api/health says which
+#                       plan is in use.
 #                       Without a key the Worker uses the keyless public API, slower and with less history.
 #   SOLANA_RPC_URL      A Solana mainnet RPC URL with reward history that serves cloud servers (a keyed endpoint).
 #                       The public endpoint refuses Cloudflare; local runs with Node use it without a key.
