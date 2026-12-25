@@ -16,6 +16,8 @@ const HOSTS = {
 
 /** Without a paid plan, price history reaches back 365 days, and a window that starts earlier is refused whole. */
 const FREE_HISTORY_MS = 365 * 86400e3 - 3600e3; // an hour inside the limit
+/** Its hourly points only reach back about three months; an older window comes in daily points, or is refused. */
+const FREE_HOURLY_SEC = 89 * 86400;
 /** After the paid key was refused, calls go straight to the Demo key; the paid one is tried again this much later. */
 const RETRY_PAID_MS = 3600e3;
 /** The Demo plan has 10,000 credits a month (one per answered call), shared with another project: at most half are
@@ -262,14 +264,22 @@ export class Coingecko {
 
   /**
    * Price history of a coin in one currency. For a window of 2 to 90 days the API returns hourly points.
-   * Returns [[ms, price], ...]. Without a paid plan the window starts at freeHistoryFrom at the earliest.
+   * Returns [[ms, price], ...]. Without a paid plan the window starts at freeHistoryFrom at the earliest, and one
+   * that starts more than three months ago can come in daily points (00:00 UTC) instead of hourly ones.
    */
   async marketChartRange(id, currency, fromSec, toSec, { ttl = 3600 } = {}) {
     const window = (plan) => {
       const from = plan === "pro" ? fromSec : Math.max(fromSec, this.freeHistoryFrom);
       return from < toSec ? { vs_currency: currency, from, to: toSec } : null;
     };
-    const res = await this.get(`/coins/${id}/market_chart/range`, window, { tpl: "/coins/{id}/market_chart/range", ttl });
+    const read = (params) => this.get(`/coins/${id}/market_chart/range`, params, { tpl: "/coins/{id}/market_chart/range", ttl });
+    let res;
+    try {
+      res = await read(window);
+    } catch (e) {
+      if (!e?.refused || (await this.plan()) === "pro" || fromSec > this.now / 1000 - FREE_HOURLY_SEC) throw e;
+      res = await read((plan) => window(plan) && { ...window(plan), interval: "daily" });
+    }
     return res?.prices || [];
   }
 

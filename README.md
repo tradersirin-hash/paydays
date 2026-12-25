@@ -19,7 +19,7 @@ Data by [Coingecko API](https://www.coingecko.com/en/api). Staking data read fro
 | **Coingecko API** | Hourly SOL price history in your currency to value each payday; current prices of SOL and LSTs; onchain token data and SOL pools for the long tail of liquid staking tokens. [Details](#how-the-coingecko-api-is-used) |
 | **Solana** | Reads mainnet directly: stake accounts an address controls, each epoch's reward (`getInflationReward`), the block it landed in, and stake pool accounts for what backs each LST. [Details](#how-solana-is-used) |
 | **Real data only** | No mock numbers anywhere. The samples are real mainnet accounts owned by programs, not people. The stake sample opens on a saved result with its date on it, and a live reading replaces it. |
-| **Code** | Plain JavaScript, no framework, no build step. A Cloudflare Worker (API + static page) and D1. 48 tests: `npm test`. |
+| **Code** | Plain JavaScript, no framework, no build step. A Cloudflare Worker (API + static page) and D1. 52 tests: `npm test`. |
 
 ## What you see
 
@@ -53,7 +53,9 @@ When an LST's aggregated coin price has stopped updating (some LSTs stop trading
 If the paid key is refused (it ended, or its plan changed), the Worker makes the same call with a free Demo key (`COINGECKO_DEMO_KEY`) and stays on it, trying the paid one again once an hour. `/api/health` says which plan is in use and how many Demo credits this month took. Two things differ on the Demo plan:
 
 - **Credits.** It has 10,000 a month. Paydays uses at most 5,000, and at most 500 in a day; the cron then refreshes prices every six hours instead of every half hour (about 370 credits a month). A visit costs 1 to 3 credits, a liquid staking token 3 to 5 more. Past the limit, the prices already kept in D1 are still served.
-- **History.** Prices reach back 365 days. Older windows that D1 already has stay complete; for others, the page says how many paydays have no price and leaves them out of the sum.
+- **History.** Hourly prices reach back about three months, daily ones 365 days. Windows that D1 already has in hourly prices stay as they are. For others Paydays uses the day's price (00:00 UTC) nearest each payday, or none if it is older than 365 days, and the page says how many paydays that concerns.
+
+`node local/fill-prices.mjs URL --run` fills a site's D1 with a year's hourly prices in all 45 currencies while the paid key works (at most 225 calls; without `--run` it only says what it would do).
 
 ## How Solana is used
 
@@ -103,8 +105,8 @@ npm run deploy
 | `src/worker.js` | API: prices, currencies, LST market data, health; the cron keeps the newest price window fresh. |
 | `src/rpc.js` | The read-only Solana relay. |
 | `src/coingecko.js`, `src/market.js` | Coingecko client and LST market data. |
-| `local/` | Local runner, D1 stand-in, and the scripts that rebuild the stake pool list and the sample. |
-| `test/` | `node --test`: payday maths, statement CSV, stake pool decoding (a real Jito pool account), the reward reader, relay rules and storage, price windows, stale and missing prices, the switch to the Demo plan and its credits. |
+| `local/` | Local runner, D1 stand-in, and the scripts that rebuild the stake pool list and the sample, and fill a site's price history. |
+| `test/` | `node --test`: payday maths, statement CSV, stake pool decoding (a real Jito pool account), the reward reader, relay rules and storage, price windows, stale, missing and daily prices, the switch to the Demo plan and its credits. |
 
 ## Privacy
 
@@ -114,7 +116,7 @@ Paydays never asks you to sign anything; connecting a wallet only reads its addr
 
 - Paydays counts the inflation rewards that `getInflationReward` reports. MEV tips that some validators pass on to their stakers arrive separately and are not counted.
 - It finds the stake accounts an address controls now. Stake accounts that were closed or handed to another address are not found, so their paydays are missing.
-- A payday's time is the block its reward landed in; its price is Coingecko's hourly point nearest that time (within 3 hours).
+- A payday's time is the block its reward landed in; its price is Coingecko's hourly point nearest that time (within 3 hours), or a daily one where the plan in use has no hourly prices; the page then says so.
 - For liquid staking tokens Paydays shows the latest payday and the ways out today, not a history of past paydays. Marinade's own ways out (instant with a fee, or delayed) and INF's backing (a pool of many LSTs) are not read yet.
 - Months and years are in UTC.
 - From January to March the page sums up the year that just ended, for its statement; the 7-day and monthly totals are current.

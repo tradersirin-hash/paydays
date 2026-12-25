@@ -131,8 +131,12 @@ async function rpcCall(ctx, request) {
 /**
  * Hourly prices of a coin in one currency for one 88-day chunk (chunk k covers [k, k+1) x 88 days since 1970).
  * One Coingecko call per chunk, kept in D1; a chunk that has ended is never fetched again.
- * Without a paid plan Coingecko's history reaches back 365 days, so an old chunk that isn't in D1 yet can miss its
- * start (or all of it): `missingBefore` (unix seconds) then says from when on there are prices.
+ *
+ * Without a paid plan Coingecko's history is shorter, so for an old chunk that isn't in D1 yet:
+ *   - prices reach back 365 days: `missingBefore` (unix seconds) says from when on there are any;
+ *   - hourly ones reach back about three months: before that the points can be daily.
+ * Such a chunk is kept as open, so a paid key completes it, but the free plan doesn't ask for it again. And what is
+ * kept is only added to, never replaced: a later answer of the free plan can be shorter or coarser.
  */
 export async function priceChunk(ctx, coin, cur, k, reader = "visit") {
   if (!COINS.has(coin)) throw new HttpError(400, "bad-coin");
@@ -142,19 +146,20 @@ export async function priceChunk(ctx, coin, cur, k, reader = "visit") {
   if (start > nowSec || start < Date.UTC(2020, 0, 1) / 1000) throw new HttpError(400, "bad-chunk");
   const from = start - 3600;
   const to = Math.min(end + 3600, nowSec);
-  const ended = end + 3600 < nowSec - 3 * 3600;
-  const cutShort = async () => from < ctx.cg.freeHistoryFrom && (await ctx.cg.plan()) !== "pro";
+  const settledAt = end + 4 * 3600; // from here on the chunk's last hour is in
+  const ended = nowSec > settledAt;
+  const free = async () => (await ctx.cg.plan()) !== "pro";
   const answer = (points, closed, fetchedAt, calls) => {
     const first = points[0]?.[0] ?? end;
     return { coin, currency: cur, chunk: k, from: start, to: end, closed, ...(!closed && ended && first > start + 3600 ? { missingBefore: first } : {}), fetchedAt, points, calls };
   };
+  let row = null;
   let stored = null;
   if (ctx.db) {
-    const row = await ctx.db.prepare("SELECT points, closed, fetched_at FROM prices WHERE coin = ? AND currency = ? AND chunk = ?").bind(coin, cur, k).first();
+    row = await ctx.db.prepare("SELECT points, closed, fetched_at FROM prices WHERE coin = ? AND currency = ? AND chunk = ?").bind(coin, cur, k).first();
     if (row) stored = () => answer(JSON.parse(row.points), !!row.closed, row.fetched_at, [{ endpoint: "/coins/{id}/market_chart/range", live: 0, cached: 1 }]);
-    const maxAge = MAX_AGE_MS[(await ctx.cg.plan()) === "pro" ? "paid" : "free"][reader];
-    // a chunk the free plan cut short can only come back shorter: what was kept stays
-    if (row && (row.closed || row.fetched_at > ctx.now - maxAge || (ended && (await cutShort())))) return stored();
+    const final = async () => ended && (from < ctx.cg.freeHistoryFrom || row.fetched_at > settledAt * 1000); // all the free plan has
+    if (row && (row.closed || row.fetched_at > ctx.now - MAX_AGE_MS[(await free()) ? "free" : "paid"][reader] || ((await free()) && (await final())))) return stored();
   }
   let raw;
   try {
@@ -163,8 +168,16 @@ export async function priceChunk(ctx, coin, cur, k, reader = "visit") {
     if (e instanceof BudgetError && stored) return stored();
     throw e;
   }
-  const points = raw.filter((p) => Number.isFinite(p[1])).map(([ms, p]) => [Math.round(ms / 1000), Number(p.toPrecision(8))]);
-  const closed = ended && points.length > 0 && !(await cutShort());
+  let points = raw.filter((p) => Number.isFinite(p[1])).map(([ms, p]) => [Math.round(ms / 1000), Number(p.toPrecision(8))]);
+  let closed = ended && points.length > 0;
+  if (await free()) {
+    if (row) {
+      const kept = JSON.parse(row.points).slice(0, -1); // the last one was the price at that moment, not an hour's
+      points = [...kept, ...points.filter((p) => !kept.length || p[0] > kept[kept.length - 1][0])];
+    }
+    const hourly = points.every((p, i) => !i || p[0] - points[i - 1][0] < 12 * 3600);
+    closed = closed && hourly && points[0][0] <= start + 3600;
+  }
   if (ctx.db && points.length) {
     await ctx.db
       .prepare("INSERT OR REPLACE INTO prices (coin, currency, chunk, points, closed, fetched_at) VALUES (?, ?, ?, ?, ?, ?)")

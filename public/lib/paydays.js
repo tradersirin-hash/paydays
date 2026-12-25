@@ -20,7 +20,9 @@ export function mergePoints(chunks) {
   return out;
 }
 
-/** The price point nearest to `sec` (binary search): { at, price, gap } or null if there is none within 3 hours. */
+/** The price point nearest to `sec` (binary search): { at, price, gap } or null if there is none within 3 hours.
+ * Where the points around it are a day apart (the free Coingecko plan has no hourly ones that old), it is the nearest
+ * daily one, marked `daily`. */
 export function nearestPrice(points, sec, maxGap = 3 * 3600) {
   if (!points.length) return null;
   let lo = 0;
@@ -33,7 +35,9 @@ export function nearestPrice(points, sec, maxGap = 3 * 3600) {
   let best = points[lo];
   if (lo > 0 && Math.abs(points[lo - 1][0] - sec) <= Math.abs(best[0] - sec)) best = points[lo - 1];
   const gap = Math.abs(best[0] - sec);
-  return gap <= maxGap ? { at: best[0], price: best[1], gap } : null;
+  if (gap <= maxGap) return { at: best[0], price: best[1], gap };
+  const between = lo > 0 && points[lo][0] >= sec && points[lo][0] - points[lo - 1][0] <= 25 * 3600;
+  return between ? { at: best[0], price: best[1], gap, daily: true } : null;
 }
 
 /**
@@ -76,7 +80,7 @@ export function buildPaydays(epochs, slotMs = 400) {
 export function valuePaydays(paydays, points) {
   return paydays.map((p) => {
     const px = p.time != null ? nearestPrice(points, p.time) : null;
-    return { ...p, price: px?.price ?? null, priceAt: px?.at ?? null, value: px ? p.sol * px.price : null };
+    return { ...p, price: px?.price ?? null, priceAt: px?.at ?? null, daily: !!px?.daily, value: px ? p.sol * px.price : null };
   });
 }
 

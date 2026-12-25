@@ -497,7 +497,17 @@ function tooOld(list) {
   return none.length < list.length && none.every((p) => p.time != null && p.time < from) ? none.length : 0;
 }
 
-/** Paydays without a price aren't in a sum: says how many, and why. Empty when every one has its price. */
+/** What a sum over these paydays doesn't say by itself: how many are at a day's price instead of the hour's, and how
+ * many have no price, and why. Empty when every one has its hour's price. */
+function priceNote(list) {
+  const n = list.filter((p) => p.daily).length;
+  const daily = n ? `${n} of ${list.length} paydays ${n === 1 ? "is" : "are"} valued at Coingecko's daily price (00:00 UTC), not the hour's: its free plan, in use now, has hourly prices for recent months only.` : "";
+  const old = tooOld(list);
+  if (daily && old) return `${daily} It has none older than 365 days, so ${old} payday${old === 1 ? "" : "s"} before ${fmtDate(pricesFrom(), false, "UTC")} ${old === 1 ? "isn't" : "aren't"} in that figure.`;
+  return [daily, missingNote(list)].filter(Boolean).join(" ");
+}
+
+/** The paydays without a price, which aren't in the sum: how many, and why. */
 function missingNote(list) {
   const old = tooOld(list);
   if (old) return `${old} payday${old === 1 ? "" : "s"} before ${fmtDate(pricesFrom(), false, "UTC")} ${old === 1 ? "isn't" : "aren't"} in that figure: Coingecko's free plan, in use now, has prices for the last 365 days only.`;
@@ -601,7 +611,8 @@ function renderSummary(paydays) {
       const list = y.count ? paydaysInYear(paydays, year) : paydays;
       const old = tooOld(list) > 0;
       const noPrices = (y.count ? y : t.all).value == null && !old;
-      const note = old ? `<span class="soft" style="display:block;font-size:15px;font-weight:400;margin-top:4px">${esc(missingNote(list))}</span>` : "";
+      const said = noPrices ? "" : priceNote(list);
+      const note = said ? `<span class="soft" style="display:block;font-size:15px;font-weight:400;margin-top:4px">${esc(said)}</span>` : "";
       $("headline").innerHTML = noPrices
         ? `Staking paid you <b>${fmtSol(y.count ? y.sol : t.all.sol)}</b> ${y.count ? `in ${year}${loading ? " so far" : ""}` : `over the last ${t.all.count} paydays`}. <span class="soft">${chunksLoading.size ? "Loading hourly prices from Coingecko…" : priceRetry.timer ? `Some hourly prices from Coingecko haven't loaded yet; trying again in a few seconds.` : `Prices from Coingecko didn't load just now, so values in ${esc(CUR.toUpperCase())} are missing; please try again in a minute.`}</span>`
         : y.count > 0
@@ -704,7 +715,7 @@ function renderSlip(paydays) {
   el.innerHTML = `<h3>Payslip · ${esc(fmtDate(p.time))}</h3>
   <dl class="kv">
     <dt>Received</dt><dd><b>+${esc(fmtSol(p.sol, 9))}</b></dd>
-    <dt>SOL price that hour</dt><dd>${p.price != null ? `${esc(fmtCur(p.price))} <span class="soft">(Coingecko hourly point at ${esc(fmtUtcHour(p.priceAt))})</span>` : p.time < pricesFrom() ? "older than the 365 days of prices Coingecko's free plan has" : "not loaded"}</dd>
+    <dt>SOL price that ${p.daily ? "day" : "hour"}</dt><dd>${p.price != null ? `${esc(fmtCur(p.price))} <span class="soft">(Coingecko ${p.daily ? "daily price, the nearest one it has:" : "hourly point at"} ${esc(fmtUtcHour(p.priceAt))})</span>` : p.time < pricesFrom() ? "older than the 365 days of prices Coingecko's free plan has" : "not loaded"}</dd>
     <dt>Worth when it landed</dt><dd><b>${esc(fmtCur(p.value))}</b></dd>
     <dt>Worth ${S.saved ? `on ${esc(priceDay())}` : "today"}</dt><dd>${px ? esc(fmtCur(p.sol * px)) : "–"}</dd>
     <dt>Stake after this payday</dt><dd>${esc(fmtSol(p.balanceAfter))}</dd>
@@ -797,7 +808,7 @@ function renderStatement(paydays) {
   }
   const sol = rows.reduce((s, p) => s + p.sol, 0);
   const value = rows.reduce((s, p) => s + (p.value ?? 0), 0);
-  const note = loading ? "" : missingNote(rows);
+  const note = loading ? "" : priceNote(rows);
   const mName = (k) => new Intl.DateTimeFormat(LOCALE, { month: "long", timeZone: "UTC" }).format(new Date(Date.UTC(year, k, 1)));
   $("statement").innerHTML = `<p>${rows.length} paydays from 1 January to ${esc(until)} (UTC): <b>${esc(fmtSol(sol))}</b>, worth <b>${esc(fmtCur(value))}</b> when they landed${px ? `, ${esc(fmtCur(sol * px))} at ${S.saved ? `the price on ${esc(priceDay())}` : "today's price"}` : ""}.${loading ? ` <span class="soft">Still reading older paydays: the statement fills in as they arrive.</span>` : ""}${note ? ` <span class="soft">${esc(note)}</span>` : ""}</p>
   <div class="scroll"><table><thead><tr><th>Month (UTC)</th><th class="r">Paydays</th><th class="r">SOL received</th><th class="r">Worth when received</th></tr></thead><tbody>${[...months.entries()]
@@ -824,7 +835,7 @@ function printSheet(paydays, year) {
   const sol = rows.reduce((s, p) => s + p.sol, 0);
   const value = rows.reduce((s, p) => s + (p.value ?? 0), 0);
   $("printSheet").innerHTML = `<h1>Staking income statement, ${year}</h1>
-  <p>Address ${esc(S.address)} · ${rows.length} paydays · ${esc(fmtSol(sol, 9))} · ${esc(fmtCur(value))} (${esc(CUR.toUpperCase())}, at the SOL price in the hour each payday landed)${missingNote(rows) ? `. ${esc(missingNote(rows))}` : ""}</p>
+  <p>Address ${esc(S.address)} · ${rows.length} paydays · ${esc(fmtSol(sol, 9))} · ${esc(fmtCur(value))} (${esc(CUR.toUpperCase())}, at the SOL price in the hour each payday landed)${priceNote(rows) ? `. ${esc(priceNote(rows))}` : ""}</p>
   <table><thead><tr><th>Paid at (UTC)</th><th>Epoch</th><th>SOL received</th><th>SOL price (${esc(CUR.toUpperCase())})</th><th>Value (${esc(CUR.toUpperCase())})</th></tr></thead><tbody>${rows
     .map((p) => `<tr><td>${esc(new Date(p.time * 1000).toISOString().slice(0, 16).replace("T", " "))}</td><td>${p.epoch}</td><td>${p.sol.toFixed(9)}</td><td>${p.price ?? ""}</td><td>${p.value == null ? "" : p.value.toFixed(2)}</td></tr>`)
     .join("")}</tbody></table>

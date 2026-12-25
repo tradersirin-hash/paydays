@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DEMO_DAY_CREDITS, DEMO_MONTH_CREDITS, MemoryCache } from "../src/coingecko.js";
+import { buildPaydays, nearestPrice, valuePaydays } from "../public/lib/paydays.js";
 import { marketOf, num } from "../src/market.js";
 import { context, handle, PRICE_CHUNK_SEC, tick } from "../src/worker.js";
 import { openD1 } from "../local/d1.mjs";
@@ -19,14 +20,18 @@ const refusal = (status, code) => () => Response.json({ status: { error_code: co
 
 /** A site with both keys set, over a fake Coingecko. `pro` and `demo` answer instead of the plan when given. */
 function site({ pro = refusal(401, 10002), demo = null, keys = {} } = {}) {
-  const s = { nowMs: T0, pro, demo, calls: [] };
+  const s = { nowMs: T0, pro, demo, calls: [], olderThan3Months: "hourly" }; // or "daily" points, or "refused"
   const serve = (u, free) => {
     if (u.pathname.endsWith("/market_chart/range")) {
       const from = Number(u.searchParams.get("from"));
       const to = Number(u.searchParams.get("to"));
       if (free && from < s.nowMs / 1000 - 365 * DAY) return Response.json({ error: { status: { error_code: 10012, error_message: "Your request exceeds the allowed time range." } } }, { status: 401 });
+      const old = free && from < s.nowMs / 1000 - 90 * DAY;
+      const daily = u.searchParams.get("interval") === "daily" || (old && s.olderThan3Months === "daily");
+      if (old && !daily && s.olderThan3Months === "refused") return refusal(401, 10012)();
+      const step = daily ? DAY : 3600;
       const prices = [];
-      for (let t = Math.ceil(from / 3600) * 3600; t <= to; t += 3600) prices.push([t * 1000, 100 + (t % 7)]);
+      for (let t = Math.ceil(from / step) * step; t <= to; t += step) prices.push([t * 1000, (daily ? 500 : 100) + (t % 7)]);
       return Response.json({ prices });
     }
     if (u.pathname.endsWith("/simple/price")) return Response.json({ solana: { usd: 60, eur: 55, last_updated_at: Math.floor(s.nowMs / 1000) } });
@@ -165,17 +170,90 @@ test("a chunk kept while the paid key worked is whole on the Demo plan too", asy
   assert.deepEqual(s.took(), []);
 });
 
+const gaps = (points) => new Set(points.slice(1).map((p, i) => p[0] - points[i][0]));
+
+test("hourly prices the free plan no longer has: daily ones instead, kept until a paid key brings the hourly ones", async () => {
+  for (const how of ["daily", "refused"]) {
+    const s = site();
+    s.olderThan3Months = how;
+    await s.get("/api/now?currency=eur");
+    s.took();
+    const k = chunkOf(Date.UTC(2026, 3, 1));
+    const a = await s.get(`/api/prices/solana/eur/${k}`);
+    assert.equal(a.status, 200, how);
+    assert.deepEqual([...gaps(a.body.points)], [DAY]);
+    assert.equal(a.body.points[0][0], k * PRICE_CHUNK_SEC);
+    assert.equal(a.body.closed, false);
+    assert.equal(a.body.missingBefore, undefined);
+    assert.equal(s.took().length, how === "refused" ? 2 : 1);
+    assert.equal((await s.get("/api/health")).body.coingeckoDemo.creditsThisMonth, 2, "the refused call costs nothing");
+    s.nowMs += 5 * DAY * 1000;
+    await s.get(`/api/prices/solana/eur/${k}`);
+    assert.deepEqual(s.took(), [], "asked for once");
+    s.pro = null;
+    await s.get("/api/now?currency=eur");
+    const b = await s.get(`/api/prices/solana/eur/${k}`);
+    assert.equal(b.body.closed, true);
+    assert.deepEqual([...gaps(b.body.points)], [3600]);
+  }
+});
+
+test("hourly prices already kept are added to, never replaced by the free plan's daily ones", async () => {
+  const s = site({ pro: null });
+  const k = chunkOf(T0); // 11 Nov 2026 to 7 Feb 2027
+  const before = await s.get(`/api/prices/solana/eur/${k}`);
+  s.pro = refusal(401, 10002);
+  s.olderThan3Months = "daily";
+  s.nowMs = Date.UTC(2027, 2, 20);
+  await s.get("/api/now?currency=eur");
+  const after = await s.get(`/api/prices/solana/eur/${k}`);
+  const kept = before.body.points.slice(0, -1);
+  assert.deepEqual(after.body.points.slice(0, kept.length), kept);
+  assert.ok(after.body.points.length > kept.length + 25, "daily ones up to the window's end");
+  assert.deepEqual([...gaps(after.body.points.slice(kept.length + 1))], [DAY]);
+  assert.equal(after.body.closed, false);
+  s.took();
+  s.nowMs += 10 * DAY * 1000;
+  assert.deepEqual((await s.get(`/api/prices/solana/eur/${k}`)).body.points, after.body.points);
+  assert.deepEqual(s.took(), []);
+});
+
+test("an open window grows on the free plan, and closes whole once it has ended", async () => {
+  const s = site();
+  const k = chunkOf(T0);
+  await s.get(`/api/prices/solana/eur/${k}`);
+  for (const day of [Date.UTC(2027, 0, 20, 7, 30), Date.UTC(2027, 1, 7, 12)]) {
+    s.nowMs = day;
+    const r = await s.get(`/api/prices/solana/eur/${k}`);
+    assert.deepEqual([...gaps(r.body.points)], [3600], "no hour missing or doubled");
+    assert.equal(r.body.points[0][0], k * PRICE_CHUNK_SEC - 3600);
+    assert.equal(r.body.closed, day === Date.UTC(2027, 1, 7, 12));
+  }
+});
+
+test("a payday among daily prices takes the nearest day's and says so; past the last price there is none", () => {
+  const t = Date.UTC(2026, 3, 1) / 1000;
+  const points = [[t, 80], [t + DAY, 84], [t + 2 * DAY, 88], [t + 2 * DAY + 3600, 89]];
+  assert.deepEqual(nearestPrice(points, t + 10 * 3600), { at: t, price: 80, gap: 10 * 3600, daily: true });
+  assert.equal(nearestPrice(points, t + 15 * 3600).price, 84);
+  assert.equal(nearestPrice(points, t + DAY + 1800).daily, undefined, "within three hours it is as good as an hourly one");
+  assert.equal(nearestPrice(points, t + 2 * DAY + 10 * 3600), null);
+  assert.equal(nearestPrice(points, t - 10 * 3600), null);
+  const [p] = valuePaydays(buildPaydays(new Map([[900, { results: { A: [2e9, 1e12, 1000, 0] }, time: [1000, t + 10 * 3600] }]]), 400), points);
+  assert.deepEqual([p.price, p.daily, p.value], [80, true, 160]);
+});
+
 test("a month of the cron on the Demo plan costs under 400 credits; with the paid key it runs as before", async () => {
-  const month = async (s) => {
+  const run = async (s, days) => {
     s.nowMs = Date.UTC(2027, 0, 1); // inside one 88-day chunk until 6 February
-    for (let i = 0; i < 31 * 48; i++, s.nowMs += HOUR / 2) await tick(s.ctx());
+    for (let i = 0; i < days * 48; i++, s.nowMs += HOUR / 2) await tick(s.ctx());
     return s.took();
   };
-  const demo = await month(site());
+  const demo = await run(site(), 31);
   const credits = demo.filter((c) => c.startsWith("demo")).length;
   assert.ok(credits > 300 && credits < 400, `${credits} credits`);
   assert.ok(demo.length - credits < 130, "and the paid key isn't tried more than once per refresh");
-  assert.equal((await month(site({ pro: null }))).length, 31 * 48 * 3);
+  assert.equal((await run(site({ pro: null }), 2)).length, 2 * 48 * 3);
 });
 
 test("this site's share of the Demo credits is a hard stop; prices already kept are still served", async () => {

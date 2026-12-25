@@ -47,7 +47,7 @@ for (const cur of curs) {
   const used = new Map();
   for (const t of landed) {
     const p = nearestPrice(points, t);
-    if (!p) throw new Error(`no ${cur} price near ${new Date(t * 1000).toISOString()}`);
+    if (!p || p.daily) throw new Error(`no hourly ${cur} price near ${new Date(t * 1000).toISOString()}`);
     used.set(p.at, p.price);
   }
   if (!(px[cur] > 0)) throw new Error(`no ${cur} price now`);
